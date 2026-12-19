@@ -45,14 +45,12 @@ kurulumuna hafif bir alternatif.
 
 ## Öne çıkanlar
 
-|  |  |
-|---|---|
-| 🪶 **Gerçekten hafif** | Ölçülen yük: 16 iş parçacıklı bir işlemcide yaklaşık %0,01 CPU ve ~13 MB özel bellek. Yalnızca görünen bir sayı değişince yeniden çizer; ekran kapalıyken ya da tam ekran bir uygulama açıkken bekler ve kendini Windows'a verimli mod (EcoQoS) olarak bildirir. |
-| 🌡️ **Sıcaklıklar dahil** | İşlemci (Intel ve AMD Ryzen), ekran kartı (her marka) ve NVMe SSD sıcaklığı. Değerler ısındıkça önce turuncuya, sonra kırmızıya döner. |
-| 🎨 **Windows'un parçası gibi** | Segoe UI Variable, saatle aynı iki satırlık ritim, açık/koyu temaya uyan renkler ve seçilebilen üç görünüm. |
-| 🔎 **Üzerine gelince ayrıntı kartı** | Son 60 ölçümün grafikleri, işlemci ve ekran kartı modeli, video belleği, GB cinsinden bellek, SSD modeli. |
-| 🌍 **Türkçe ve İngilizce** | Windows'un diline uyar; menüden istediğin zaman değiştirebilirsin. |
-| 🧹 **Geride iz bırakmaz** | Menüdeki *Kaldır…* otomatik başlatmayı, zamanlanmış görevi, kurulu kopyayı ve ayarları siler. |
+- 🪶 **Gerçekten hafif**<br>Ölçülen yük: 16 iş parçacıklı bir işlemcide yaklaşık %0,01 CPU ve ~13 MB özel bellek. Yalnızca görünen bir sayı değişince yeniden çizer; ekran kapalıyken ya da tam ekran bir uygulama açıkken bekler ve kendini Windows'a verimli mod (EcoQoS) olarak bildirir.
+- 🌡️ **Sıcaklıklar dahil**<br>İşlemci (Intel ve AMD Ryzen), ekran kartı (her marka) ve NVMe SSD sıcaklığı. Değerler ısındıkça önce turuncuya, sonra kırmızıya döner.
+- 🎨 **Windows'un parçası gibi**<br>Segoe UI Variable, saatle aynı iki satırlık ritim, açık/koyu temaya uyan renkler ve seçilebilen üç görünüm.
+- 🔎 **Üzerine gelince ayrıntı kartı**<br>Son 60 ölçümün grafikleri, işlemci ve ekran kartı modeli, video belleği, GB cinsinden bellek, SSD modeli.
+- 🌍 **Türkçe ve İngilizce**<br>Windows'un diline uyar; menüden istediğin zaman değiştirebilirsin.
+- 🧹 **Geride iz bırakmaz**<br>Menüdeki *Kaldır…* otomatik başlatmayı, zamanlanmış görevi, kurulu kopyayı ve ayarları siler.
 
 ## Başlarken
 

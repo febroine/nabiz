@@ -45,14 +45,12 @@ a HWiNFO tray setup.
 
 ## Highlights
 
-|  |  |
-|---|---|
-| 🪶 **Truly light** | ~0.01% of a 16-thread CPU and ~13 MB of private memory, measured. Redraws only when a visible number changes, pauses while the screen is off or a full-screen app runs, and runs as an efficiency-mode (EcoQoS) process. |
-| 🌡️ **Temperatures included** | CPU (Intel & AMD Ryzen), GPU (any vendor) and NVMe SSD temperatures. Values turn orange and then red as they heat up. |
-| 🎨 **Looks like part of Windows** | Segoe UI Variable, the clock's two-row rhythm, light and dark theme colors, three styles to choose from. |
-| 🔎 **Detail card on hover** | Graphs of the last 60 readings, CPU and GPU model, video memory, memory in GB, SSD model. |
-| 🌍 **English & Turkish** | Follows the Windows display language; switch any time from the menu. |
-| 🧹 **Leaves nothing behind** | *Uninstall…* in the menu removes the autostart entry, the scheduled task, the installed copy and the settings. |
+- 🪶 **Truly light**<br>~0.01% of a 16-thread CPU and ~13 MB of private memory, measured. Redraws only when a visible number changes, pauses while the screen is off or a full-screen app runs, and runs as an efficiency-mode (EcoQoS) process.
+- 🌡️ **Temperatures included**<br>CPU (Intel & AMD Ryzen), GPU (any vendor) and NVMe SSD temperatures. Values turn orange and then red as they heat up.
+- 🎨 **Looks like part of Windows**<br>Segoe UI Variable, the clock's two-row rhythm, light and dark theme colors, three styles to choose from.
+- 🔎 **Detail card on hover**<br>Graphs of the last 60 readings, CPU and GPU model, video memory, memory in GB, SSD model.
+- 🌍 **English & Turkish**<br>Follows the Windows display language; switch any time from the menu.
+- 🧹 **Leaves nothing behind**<br>*Uninstall…* in the menu removes the autostart entry, the scheduled task, the installed copy and the settings.
 
 ## Get started
 
