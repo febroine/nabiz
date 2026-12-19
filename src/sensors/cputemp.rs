@@ -6,6 +6,10 @@
 
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::System::Registry::{RegOpenKeyExW, RegCloseKey, HKEY, HKEY_LOCAL_MACHINE, KEY_READ};
+use windows::Win32::System::Services::{
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, StartServiceW, SC_MANAGER_CONNECT, SERVICE_START,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -81,6 +85,52 @@ fn amd_tctl_offset(brand: &str) -> f32 {
     T.iter().find(|(id, _)| brand.contains(id)).map(|t| t.1).unwrap_or(0.0)
 }
 
+/// Is the PawnIO driver installed (its service registered), even if it isn't running?
+pub fn driver_installed() -> bool {
+    let mut k = HKEY::default();
+    unsafe {
+        let ok = RegOpenKeyExW(HKEY_LOCAL_MACHINE, w!("SYSTEM\\CurrentControlSet\\Services\\PawnIO"), 0, KEY_READ, &mut k).is_ok();
+        if ok {
+            let _ = RegCloseKey(k);
+        }
+        ok
+    }
+}
+
+/// Elevated: starts the PawnIO service. It's a demand-start driver, so after a reboot it may not be
+/// running until something starts it.
+pub fn start_driver() -> bool {
+    unsafe {
+        let Ok(scm) = OpenSCManagerW(None, None, SC_MANAGER_CONNECT) else { return false };
+        let ok = match OpenServiceW(scm, w!("PawnIO"), SERVICE_START) {
+            Ok(svc) => {
+                // Already running counts as success too.
+                let r = StartServiceW(svc, None).is_ok() || GetLastError().0 == 1056;
+                let _ = CloseServiceHandle(svc);
+                r
+            }
+            Err(_) => false,
+        };
+        let _ = CloseServiceHandle(scm);
+        ok
+    }
+}
+
+fn open_device() -> Result<HANDLE, windows::Win32::Foundation::WIN32_ERROR> {
+    unsafe {
+        CreateFileW(
+            w!("\\\\?\\GLOBALROOT\\Device\\PawnIO"),
+            GENERIC_READ_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            HANDLE::default(),
+        )
+        .map_err(|_| GetLastError())
+    }
+}
+
 impl CpuTemp {
     pub fn open(brand: &str) -> Self {
         let mut s = Self { h: HANDLE::default(), vendor: None, pci_mutex: HANDLE::default(), state: State::Failed };
@@ -92,21 +142,27 @@ impl CpuTemp {
             s.state = State::Unsupported;
             return s;
         }
-        let h = unsafe {
-            CreateFileW(
-                w!("\\\\?\\GLOBALROOT\\Device\\PawnIO"),
-                GENERIC_READ_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
-                HANDLE::default(),
-            )
-        };
+        let mut h = open_device();
+        if h.is_err() && h != Err(ERROR_ACCESS_DENIED) && driver_installed() && crate::elevate::is_admin() && start_driver() {
+            h = open_device();
+        }
         let h = match h {
             Ok(h) => h,
-            Err(_) => {
-                s.state = if unsafe { GetLastError() } == ERROR_ACCESS_DENIED { State::NoAdmin } else { State::NoDriver };
+            Err(e) => {
+                let installed = driver_installed();
+                s.state = if crate::elevate::is_admin() {
+                    // Elevated and still no device: the driver is missing or broken (setup can repair it).
+                    if installed {
+                        State::Failed
+                    } else {
+                        State::NoDriver
+                    }
+                } else if e == ERROR_ACCESS_DENIED || installed {
+                    // Unelevated: admin rights are what's missing (an elevated process can also start a stopped driver).
+                    State::NoAdmin
+                } else {
+                    State::NoDriver
+                };
                 return s;
             }
         };
@@ -137,6 +193,12 @@ impl CpuTemp {
         } else {
             // Shared lock that serializes SMN access with other hardware tools (LibreHardwareMonitor etc.).
             s.pci_mutex = unsafe { CreateMutexW(None, false, w!("Global\\Access_PCI")) }.unwrap_or_default();
+            if s.pci_mutex.is_invalid() {
+                // Without the shared lock every reading would be skipped: report it instead of "Ok".
+                s.close();
+                s.state = State::Failed;
+                return s;
+            }
             s.vendor = Some(Vendor::Amd { offset: amd_tctl_offset(brand) });
         }
         s.state = State::Ok;
@@ -177,21 +239,18 @@ impl CpuTemp {
                 tjmax - ((v >> 16) & 0x7F) as f32
             }
             Vendor::Amd { offset } => {
-                let locked = if self.pci_mutex.is_invalid() {
-                    true
-                } else {
-                    let w = unsafe { WaitForSingleObject(self.pci_mutex, 20) };
-                    w == WAIT_OBJECT_0 || w == WAIT_ABANDONED
-                };
-                if !locked {
+                // Without the shared lock we could collide with another tool's SMN access: skip the reading.
+                if self.pci_mutex.is_invalid() {
+                    return None;
+                }
+                let w = unsafe { WaitForSingleObject(self.pci_mutex, 20) };
+                if w != WAIT_OBJECT_0 && w != WAIT_ABANDONED {
                     return None;
                 }
                 // SMU THM_TCON_CUR_TMP (SMN 0x59800): bits 31:21 = temperature × 8, bit 19 = -49 °C range
                 let v = self.exec("ioctl_read_smn", 0x0005_9800);
-                if !self.pci_mutex.is_invalid() {
-                    unsafe {
-                        let _ = ReleaseMutex(self.pci_mutex);
-                    }
+                unsafe {
+                    let _ = ReleaseMutex(self.pci_mutex);
                 }
                 let v = v?;
                 let mut c = ((v >> 21) & 0x7FF) as f32 / 8.0;

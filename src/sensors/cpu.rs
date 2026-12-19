@@ -1,10 +1,16 @@
+use std::time::{Duration, Instant};
+
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::Threading::GetSystemTimes;
 
 /// Total CPU usage: the difference between two GetSystemTimes readings.
 pub struct CpuLoad {
-    last: Option<(u64, u64)>, // (idle, total)
+    last: Option<(u64, u64, Instant)>, // (idle, total, when)
+    value: Option<f32>,
 }
+
+/// GetSystemTimes advances in ~15.6 ms steps; a shorter gap gives a random percentage.
+const MIN_GAP: Duration = Duration::from_millis(200);
 
 fn ft(t: FILETIME) -> u64 {
     ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64
@@ -12,18 +18,27 @@ fn ft(t: FILETIME) -> u64 {
 
 impl CpuLoad {
     pub fn new() -> Self {
-        let mut s = Self { last: None };
+        let mut s = Self { last: None, value: None };
         s.sample();
         s
     }
 
+    /// Forgets the last sample (after a pause): the next call starts a fresh interval.
+    pub fn reset(&mut self) {
+        self.last = None;
+        self.value = None;
+    }
+
     pub fn sample(&mut self) -> Option<f32> {
+        if self.last.is_some_and(|l| l.2.elapsed() < MIN_GAP) {
+            return self.value;
+        }
         let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
         unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).ok()? };
         // Kernel time includes idle time.
         let idle = ft(idle);
         let total = ft(kernel) + ft(user);
-        let r = self.last.and_then(|(li, lt)| {
+        let r = self.last.and_then(|(li, lt, _)| {
             let dt = total.saturating_sub(lt);
             if dt == 0 {
                 return None;
@@ -31,7 +46,8 @@ impl CpuLoad {
             let busy = dt.saturating_sub(idle.saturating_sub(li));
             Some((busy as f32 / dt as f32 * 100.0).clamp(0.0, 100.0))
         });
-        self.last = Some((idle, total));
+        self.last = Some((idle, total, Instant::now()));
+        self.value = r;
         r
     }
 }

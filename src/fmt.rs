@@ -1,8 +1,10 @@
-//! Number formatting: decimal comma in Turkish, decimal point in English; "%" after the number.
+//! Number formatting: decimal comma in Turkish, decimal point in English.
+//! Percent sign before the number in Turkish ("%12", as Task Manager writes it), after it in English.
 
 pub fn pct(v: Option<f32>) -> String {
     match v {
-        Some(v) => format!("{:.0}%", v),
+        Some(v) if crate::i18n::is_en() => format!("{:.0}%", v),
+        Some(v) => format!("%{:.0}", v),
         None => "–".into(),
     }
 }
@@ -58,7 +60,7 @@ mod tests {
 
     #[test]
     fn percents_and_temps() {
-        assert_eq!(pct(Some(12.4)), "12%");
+        assert_eq!(pct(Some(12.4)), "%12");
         assert_eq!(temp(Some(54.6)), "55°");
         assert_eq!(gb(19_500_000_000), "18,2");
     }

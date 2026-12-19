@@ -1,0 +1,34 @@
+name: Bug report
+description: Something doesn't work or looks wrong
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: A screenshot of the taskbar helps a lot.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Nabiz version
+      description: Right-click the strip; the version is near the bottom of the menu.
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 24H2
+  - type: input
+    id: hardware
+    attributes:
+      label: CPU and graphics card
+      placeholder: Ryzen 7 7800X3D, RTX 4070 Ti SUPER
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Start Nabiz with the environment variable NABIZ_LOG=1 and paste %TEMP%\nabiz.log.
+      render: text

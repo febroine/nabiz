@@ -1,5 +1,7 @@
 //! Settings: a few DWORDs under HKCU\Software\Nabiz.
 
+use std::cell::Cell;
+
 use crate::i18n::Lang;
 use windows::core::{w, PCWSTR};
 use windows::Win32::System::Registry::{
@@ -32,7 +34,28 @@ pub struct Config {
     /// Which exe setup (UAC) was offered for; it isn't offered automatically again for the same exe.
     pub setup_asked: u32,
     pub lang: Lang,
+    /// Field values as last loaded or saved (see `NAMES`). `save` writes only fields that differ,
+    /// so a stale in-memory copy of a field another process changed (setup writes `SetupAsked`,
+    /// `CpuTemp`) doesn't overwrite it when an unrelated setting is saved. `None`: never loaded,
+    /// write everything. A `Cell` because `save` takes `&self`.
+    saved: Cell<Option<[u32; FIELDS]>>,
 }
+
+const FIELDS: usize = 10;
+
+/// Registry value names, in the order of `Config::values`.
+const NAMES: [PCWSTR; FIELDS] = [
+    w!("Style"),
+    w!("ShowCpu"),
+    w!("ShowGpu"),
+    w!("ShowRam"),
+    w!("ShowSsd"),
+    w!("ShowNet"),
+    w!("Interval"),
+    w!("CpuTemp"),
+    w!("SetupAsked"),
+    w!("Language"),
+];
 
 impl Default for Config {
     fn default() -> Self {
@@ -47,6 +70,7 @@ impl Default for Config {
             cpu_temp: true,
             setup_asked: 0,
             lang: Lang::Auto,
+            saved: Cell::new(None),
         }
     }
 }
@@ -70,7 +94,7 @@ impl Config {
     pub fn load() -> Self {
         let d = Self::default();
         let b = |n, def: bool| get(n).map(|v| v != 0).unwrap_or(def);
-        Self {
+        let c = Self {
             style: match get(w!("Style")) {
                 Some(1) => Style::Plain,
                 Some(2) => Style::Graphs,
@@ -85,20 +109,40 @@ impl Config {
             cpu_temp: b(w!("CpuTemp"), d.cpu_temp),
             setup_asked: get(w!("SetupAsked")).unwrap_or(0),
             lang: Lang::from_u32(get(w!("Language")).unwrap_or(0)),
-        }
+            saved: Cell::new(None),
+        };
+        c.saved.set(Some(c.values()));
+        c
     }
 
+    /// Stored form of every field, in `NAMES` order.
+    fn values(&self) -> [u32; FIELDS] {
+        [
+            self.style as u32,
+            self.show_cpu as u32,
+            self.show_gpu as u32,
+            self.show_ram as u32,
+            self.show_ssd as u32,
+            self.show_net as u32,
+            self.interval_ms,
+            self.cpu_temp as u32,
+            self.setup_asked,
+            self.lang as u32,
+        ]
+    }
+
+    /// Indices of fields changed since the last load/save.
+    fn changed(&self) -> impl Iterator<Item = (usize, u32)> {
+        let old = self.saved.get();
+        self.values().into_iter().enumerate().filter(move |&(i, v)| old.is_none_or(|o| o[i] != v))
+    }
+
+    /// Writes only the fields changed since the last load/save.
     pub fn save(&self) {
-        set(w!("Style"), self.style as u32);
-        set(w!("ShowCpu"), self.show_cpu as u32);
-        set(w!("ShowGpu"), self.show_gpu as u32);
-        set(w!("ShowRam"), self.show_ram as u32);
-        set(w!("ShowSsd"), self.show_ssd as u32);
-        set(w!("ShowNet"), self.show_net as u32);
-        set(w!("Interval"), self.interval_ms);
-        set(w!("CpuTemp"), self.cpu_temp as u32);
-        set(w!("SetupAsked"), self.setup_asked);
-        set(w!("Language"), self.lang as u32);
+        for (i, v) in self.changed() {
+            set(NAMES[i], v);
+        }
+        self.saved.set(Some(self.values()));
     }
 }
 
@@ -106,5 +150,22 @@ impl Config {
 pub fn wipe() {
     unsafe {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, KEY);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_changed_fields_are_written() {
+        let c = Config::default();
+        assert_eq!(c.changed().count(), FIELDS, "never loaded: write everything");
+        c.saved.set(Some(c.values()));
+        let mut c2 = c.clone();
+        c2.show_gpu = false;
+        assert_eq!(c2.changed().collect::<Vec<_>>(), [(2, 0)]);
+        // A stale, untouched SetupAsked/CpuTemp is not among them.
+        assert!(c2.changed().all(|(i, _)| i != 7 && i != 8));
     }
 }

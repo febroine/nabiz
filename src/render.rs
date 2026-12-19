@@ -175,6 +175,20 @@ impl Surface {
         true
     }
 
+    /// Frees the pixel buffer (e.g. when the card is hidden); the next paint recreates it.
+    pub fn release(&mut self) {
+        if self.bmp.is_invalid() {
+            return;
+        }
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bmp);
+        }
+        self.bmp = HBITMAP::default();
+        self.w = 0;
+        self.h = 0;
+    }
+
     /// Pushes the buffer to the window. If `pos` is given the window moves there (screen coordinates).
     pub fn present(&self, hwnd: HWND, pos: Option<POINT>) {
         unsafe {
@@ -287,7 +301,8 @@ impl Renderer {
     }
 
     fn format(&self, size: f32, weight: DWRITE_FONT_WEIGHT, line: f32) -> Option<IDWriteTextFormat> {
-        let key = ((size * 10.0) as u32, weight.0, (line * 10.0) as u32);
+        // The locale is part of the format, so a language switch must not reuse the old one.
+        let key = ((size * 10.0) as u32 | (crate::i18n::is_en() as u32) << 31, weight.0, (line * 10.0) as u32);
         if let Some((_, f)) = self.formats.borrow().iter().find(|(k, _)| *k == key) {
             return Some(f.clone());
         }
@@ -386,19 +401,23 @@ impl Painter<'_> {
         let step = w / (n - 1) as f32;
         let x0 = x + w - step * (vals.len() - 1) as f32;
         let pt = |i: usize, v: f32| v2(x0 + step * i as f32, y + h - (v / max).clamp(0.0, 1.0) * h);
+        // Until the history is full, extend the oldest value to the left edge so a short history
+        // doesn't draw a box with a vertical edge in the middle of the graph.
+        let left = v2(x, y + h - (vals[0] / max).clamp(0.0, 1.0) * h);
         unsafe {
             let Ok(geo) = self.r.d2d.CreatePathGeometry() else { return };
             let Ok(sink) = geo.Open() else { return };
             if fill {
-                sink.BeginFigure(v2(x0, y + h), D2D1_FIGURE_BEGIN_FILLED);
+                sink.BeginFigure(v2(x, y + h), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(left);
                 for (i, v) in vals.iter().enumerate() {
                     sink.AddLine(pt(i, *v));
                 }
                 sink.AddLine(v2(x + w, y + h));
                 sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             }
-            sink.BeginFigure(pt(0, vals[0]), D2D1_FIGURE_BEGIN_HOLLOW);
-            for (i, v) in vals.iter().enumerate().skip(1) {
+            sink.BeginFigure(left, D2D1_FIGURE_BEGIN_HOLLOW);
+            for (i, v) in vals.iter().enumerate() {
                 sink.AddLine(pt(i, *v));
             }
             sink.EndFigure(D2D1_FIGURE_END_OPEN);
@@ -454,7 +473,7 @@ impl Metric<'_> {
         if self.temp_only {
             "100°"
         } else {
-            "100%"
+            crate::i18n::t("%100", "100%")
         }
     }
 }
@@ -622,6 +641,10 @@ pub fn draw_card(p: &Painter, d: &CardData, th: &Theme) -> (f32, f32) {
     let inner = w - pad * 2.0;
     // The background can't be drawn before the height is known, so measure first, then draw.
     let h = card_body(&Painter { r: p.r, dry: true }, d, th, pad, inner);
+    if p.dry {
+        // Measuring pass: the size is all `paint` needs.
+        return (w, h);
+    }
     p.rrect(0.5, 0.5, w - 1.0, h - 1.0, 8.0, th.card_bg);
     p.rrect_stroke(0.5, 0.5, w - 1.0, h - 1.0, 8.0, th.card_edge, 1.0);
     card_body(p, d, th, pad, inner);
@@ -633,9 +656,13 @@ fn card_body(p: &Painter, d: &CardData, th: &Theme, pad: f32, inner: f32) -> f32
     let mut y = pad - 2.0;
     let title = |y: &mut f32, t: &str, sub: &str| {
         p.text(t, pad, *y, 14.0, SEMI, 22.0, th.fg);
-        if !sub.is_empty() {
-            let sw = p.measure(sub, 11.0, REG).min(inner - 90.0);
-            p.text(sub, pad + inner - sw, *y + 1.0, 11.0, REG, 22.0, th.muted);
+        // The subtitle doesn't affect the height, so the measuring pass skips it.
+        if !sub.is_empty() && !p.dry {
+            // Keep the left 90 DIP for the title; a long model name would otherwise
+            // run past the right padding and get clipped at the surface edge.
+            let avail = inner - 90.0;
+            let (fit, sw) = fit_ellipsis(sub, avail, |s| p.measure(s, 11.0, REG));
+            p.text(&fit, pad + inner - sw, *y + 1.0, 11.0, REG, 22.0, th.muted);
         }
         *y += 26.0;
     };
@@ -669,12 +696,13 @@ fn card_body(p: &Painter, d: &CardData, th: &Theme, pad: f32, inner: f32) -> f32
         TempState::Unsupported => t("desteklenmiyor", "not supported"),
         TempState::Failed => t("okunamadı", "unavailable"),
     };
-    let note = if d.cfg.cpu_temp || d.temp_state == TempState::Ok { note } else { t("kapalı (sağ tık)", "off (right-click)") };
+    // Turned off by the user (working sensor or not): say so rather than "unavailable".
+    let note = if d.cfg.cpu_temp { note } else { t("kapalı (sağ tık)", "off (right-click)") };
     temp_row(&mut y, s.cpu_temp, note);
     y += 8.0;
 
     if d.gpu_present {
-        title(&mut y, t("Ekran kartı", "Graphics"), d.gpu_name.trim_start_matches("NVIDIA ").trim_start_matches("AMD "));
+        title(&mut y, t("Ekran kartı", "Graphics card"), d.gpu_name.trim_start_matches("NVIDIA ").trim_start_matches("AMD "));
         graph(&mut y, &d.hist.gpu, th.gpu);
         row(&mut y, t("Kullanım", "Usage"), &fmt::pct(s.gpu), th.fg);
         if s.gpu_temp.is_some() {
@@ -731,11 +759,51 @@ fn short_cpu(s: &str) -> String {
     out.join(" ")
 }
 
+/// Shortens `s` with a trailing "…" so it is at most `avail` wide; returns the text and its width.
+/// Binary search on the char count keeps it to ~log2(len) layouts, since the card redraws every tick.
+fn fit_ellipsis(s: &str, avail: f32, measure: impl Fn(&str) -> f32) -> (std::borrow::Cow<'_, str>, f32) {
+    let full = measure(s);
+    if full <= avail || s.is_empty() {
+        return (s.into(), full);
+    }
+    // Byte offsets of char boundaries, so slicing never splits a UTF-8 char.
+    let ends: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
+    let cut = |n: usize| format!("{}…", s[..ends[n]].trim_end());
+    // Largest n (chars kept) whose "prefix…" fits; n = 0 ("…" alone) is the floor.
+    let (mut lo, mut hi) = (0usize, ends.len() - 1);
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if measure(&cut(mid)) <= avail {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let out = cut(lo);
+    let w = measure(&out);
+    (out.into(), w)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn cpu_names() {
         assert_eq!(super::short_cpu("AMD Ryzen 7 7800X3D 8-Core Processor"), "Ryzen 7 7800X3D");
         assert_eq!(super::short_cpu("13th Gen Intel(R) Core(TM) i7-13700K"), "13th Gen i7-13700K");
+    }
+
+    #[test]
+    fn ellipsis_fits() {
+        // Fake font: every char is 1 unit wide.
+        let m = |s: &str| s.chars().count() as f32;
+        let (t, w) = super::fit_ellipsis("GeForce RTX 4070", 20.0, m);
+        assert_eq!((t.as_ref(), w), ("GeForce RTX 4070", 16.0));
+        let (t, w) = super::fit_ellipsis("Samsung SSD 990 PRO", 9.0, m);
+        assert_eq!(t, "Samsung…"); // "Samsung " trimmed before the ellipsis
+        assert!(w <= 9.0);
+        let (t, _) = super::fit_ellipsis("ğüşİöç ABC", 4.0, m);
+        assert_eq!(t, "ğüş…");
+        let (t, _) = super::fit_ellipsis("abc", 0.5, m);
+        assert_eq!(t, "…");
     }
 }

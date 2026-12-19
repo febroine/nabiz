@@ -16,6 +16,7 @@ const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
 
 // STORAGE_PROPERTY_ID
 const STORAGE_DEVICE_PROPERTY: u32 = 0;
+const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
 const STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY: u32 = 50;
 const STORAGE_DEVICE_TEMPERATURE_PROPERTY: u32 = 52;
 const PROTOCOL_TYPE_NVME: u32 = 3;
@@ -28,9 +29,45 @@ const MIN_INTERVAL: Duration = Duration::from_secs(10);
 pub struct Disk {
     h: HANDLE,
     pub model: String,
-    nvme_ok: bool,
-    generic_ok: bool,
+    /// Solid state (NVMe or no seek penalty): the strip says "SSD", otherwise "Disk".
+    pub solid_state: bool,
+    /// Consecutive failures per method; a method is dropped only if it never worked.
+    nvme: Method,
+    generic: Method,
     last: Option<(Instant, Option<f32>)>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Method {
+    worked: bool,
+    fails: u8,
+    /// A method that has never worked is only retried now and then (unsupported drive, or one
+    /// that isn't ready yet).
+    retry_at: Option<Instant>,
+}
+
+const SLOW_RETRY: Duration = Duration::from_secs(60);
+
+impl Method {
+    /// Believed to work: it has worked, or hasn't failed enough yet to tell.
+    fn plausible(&self) -> bool {
+        self.worked || self.fails < 3
+    }
+    fn due(&self) -> bool {
+        self.plausible() || self.retry_at.is_none_or(|t| Instant::now() >= t)
+    }
+    fn record(&mut self, ok: bool) {
+        if ok {
+            self.worked = true;
+            self.fails = 0;
+            self.retry_at = None;
+        } else {
+            self.fails = self.fails.saturating_add(1);
+            if !self.plausible() {
+                self.retry_at = Some(Instant::now() + SLOW_RETRY);
+            }
+        }
+    }
 }
 
 fn open(path: &str) -> Option<HANDLE> {
@@ -79,7 +116,8 @@ fn u32_at(b: &[u8], o: usize) -> u32 {
 fn system_disk_number() -> u32 {
     let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
     let Some(v) = open(&format!("\\\\.\\{drive}")) else { return 0 };
-    let mut b = [0u8; 64];
+    // Room for several extents (spanned/mirrored volumes); the first one is the disk we report.
+    let mut b = [0u8; 8 + 24 * 16];
     // VOLUME_DISK_EXTENTS: NumberOfDiskExtents(4) + padding(4) + DISK_EXTENT { DiskNumber(4), ... }
     let n = ioctl(v, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &mut b, 0).filter(|n| *n >= 12).map(|_| u32_at(&b, 8)).unwrap_or(0);
     unsafe {
@@ -91,8 +129,9 @@ fn system_disk_number() -> u32 {
 impl Disk {
     pub fn open() -> Option<Self> {
         let h = open(&format!("\\\\.\\PhysicalDrive{}", system_disk_number()))?;
-        let mut d = Self { h, model: String::new(), nvme_ok: true, generic_ok: true, last: None };
+        let mut d = Self { h, model: String::new(), solid_state: true, nvme: Method::default(), generic: Method::default(), last: None };
         d.model = d.read_model();
+        d.solid_state = d.nvme_temp().is_some() || !d.seek_penalty();
         Some(d)
     }
 
@@ -107,6 +146,17 @@ impl Disk {
         }
         let end = b[off..n].iter().position(|c| *c == 0).map(|p| off + p).unwrap_or(n);
         String::from_utf8_lossy(&b[off..end]).trim().to_string()
+    }
+
+    /// Does the drive have a seek penalty (spinning disk)?
+    fn seek_penalty(&self) -> bool {
+        let mut b = vec![0u8; 64];
+        b[0..4].copy_from_slice(&STORAGE_DEVICE_SEEK_PENALTY_PROPERTY.to_le_bytes());
+        // DEVICE_SEEK_PENALTY_DESCRIPTOR: Version(4) + Size(4) + IncursSeekPenalty(1)
+        match ioctl(self.h, IOCTL_STORAGE_QUERY_PROPERTY, &mut b, 12) {
+            Some(n) if n >= 9 => b[8] != 0,
+            _ => false,
+        }
     }
 
     fn nvme_temp(&self) -> Option<f32> {
@@ -138,11 +188,12 @@ impl Disk {
         let mut b = vec![0u8; 512];
         b[0..4].copy_from_slice(&STORAGE_DEVICE_TEMPERATURE_PROPERTY.to_le_bytes());
         let n = ioctl(self.h, IOCTL_STORAGE_QUERY_PROPERTY, &mut b, 12)?;
-        // STORAGE_TEMPERATURE_DATA_DESCRIPTOR: InfoCount @12, first STORAGE_TEMPERATURE_INFO @20 (Temperature @+2)
-        if n < 24 || u16_at(&b, 12) == 0 {
+        // STORAGE_TEMPERATURE_DATA_DESCRIPTOR: Version(4) Size(4) CriticalTemperature(2) WarningTemperature(2)
+        // InfoCount(2) Reserved0[2](2) Reserved1[2](8), then STORAGE_TEMPERATURE_INFO @24 (Temperature @+2).
+        if n < 28 || u16_at(&b, 12) == 0 {
             return None;
         }
-        let c = i16::from_le_bytes([b[22], b[23]]) as f32;
+        let c = i16::from_le_bytes([b[26], b[27]]) as f32;
         (c > -20.0 && c < 120.0).then_some(c)
     }
 
@@ -153,20 +204,28 @@ impl Disk {
             }
         }
         let mut v = None;
-        if self.nvme_ok {
+        if self.nvme.due() {
             v = self.nvme_temp();
-            self.nvme_ok = v.is_some() || self.last.is_some();
+            self.nvme.record(v.is_some());
         }
-        if v.is_none() && self.generic_ok {
+        if v.is_none() && self.generic.due() {
             v = self.generic_temp();
-            self.generic_ok = v.is_some() || self.last.is_some();
+            self.generic.record(v.is_some());
         }
         self.last = Some((Instant::now(), v));
         v
     }
 
     pub fn present(&self) -> bool {
-        self.nvme_ok || self.generic_ok
+        self.nvme.plausible() || self.generic.plausible()
+    }
+
+    pub fn label(&self) -> &'static str {
+        if self.solid_state {
+            "SSD"
+        } else {
+            "Disk"
+        }
     }
 }
 

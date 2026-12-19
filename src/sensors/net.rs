@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 
@@ -7,27 +7,38 @@ const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 const HARDWARE_INTERFACE: u8 = 1 << 0;
 const FILTER_INTERFACE: u8 = 1 << 1;
 
+/// Shorter gaps give noisy rates (one packet burst divided by a few milliseconds).
+const MIN_GAP: Duration = Duration::from_millis(200);
+
 /// Live network speed: the delta of the byte counters of physical, up interfaces.
 /// Virtual (Hyper-V, VPN), loopback and filter interfaces are skipped so the same traffic isn't counted twice.
+///
+/// Each interface is tracked by its LUID and only interfaces present in both samples count. Otherwise
+/// an adapter coming back up (Wi-Fi reconnect, resume from sleep) would add its whole lifetime counter
+/// in one tick and show a GB/s spike.
 pub struct Net {
-    last: Option<(u64, u64, Instant)>,
+    /// (interface LUID, bytes in, bytes out) from the last sample
+    last: Vec<(u64, u64, u64)>,
+    cur: Vec<(u64, u64, u64)>,
+    at: Option<Instant>,
+    value: Option<(f64, f64)>,
 }
 
 impl Net {
     pub fn new() -> Self {
-        let mut n = Self { last: None };
+        let mut n = Self { last: Vec::new(), cur: Vec::new(), at: None, value: None };
         n.sample();
         n
     }
 
-    fn totals() -> Option<(u64, u64)> {
+    fn read(into: &mut Vec<(u64, u64, u64)>) -> bool {
+        into.clear();
         unsafe {
             let mut t: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
             if GetIfTable2(&mut t).is_err() || t.is_null() {
-                return None;
+                return false;
             }
             let rows = std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize);
-            let (mut down, mut up) = (0u64, 0u64);
             for r in rows {
                 let flags = r.InterfaceAndOperStatusFlags._bitfield;
                 if r.Type == IF_TYPE_SOFTWARE_LOOPBACK
@@ -37,24 +48,44 @@ impl Net {
                 {
                     continue;
                 }
-                down = down.wrapping_add(r.InOctets);
-                up = up.wrapping_add(r.OutOctets);
+                into.push((r.InterfaceLuid.Value, r.InOctets, r.OutOctets));
             }
             FreeMibTable(t as *const _);
-            Some((down, up))
         }
+        true
     }
 
-    /// (download, upload) bytes/second.
+    /// Forgets the last sample (after a pause): the next call starts a fresh interval.
+    pub fn reset(&mut self) {
+        self.at = None;
+        self.value = None;
+    }
+
+    /// (download, upload) bytes/second. `None` on the first call; if the last sample is too recent,
+    /// the previous result.
     pub fn sample(&mut self) -> Option<(f64, f64)> {
-        let (down, up) = Self::totals()?;
         let now = Instant::now();
-        let r = self.last.map(|(ld, lu, lt)| {
+        if self.at.is_some_and(|t| now.duration_since(t) < MIN_GAP) {
+            return self.value;
+        }
+        if !Self::read(&mut self.cur) {
+            return None;
+        }
+        let r = self.at.map(|lt| {
             let dt = now.duration_since(lt).as_secs_f64().max(0.001);
-            // A counter can go backwards when an interface goes down and up: count that tick as zero.
-            (down.saturating_sub(ld) as f64 / dt, up.saturating_sub(lu) as f64 / dt)
+            let (mut down, mut up) = (0u64, 0u64);
+            for &(luid, i, o) in &self.cur {
+                if let Some(&(_, li, lo)) = self.last.iter().find(|e| e.0 == luid) {
+                    // A counter can be reset when a driver restarts: count that interface as zero.
+                    down += i.saturating_sub(li);
+                    up += o.saturating_sub(lo);
+                }
+            }
+            (down as f64 / dt, up as f64 / dt)
         });
-        self.last = Some((down, up, now));
+        std::mem::swap(&mut self.last, &mut self.cur);
+        self.at = Some(now);
+        self.value = r;
         r
     }
 }

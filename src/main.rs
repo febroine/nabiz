@@ -5,30 +5,32 @@ mod config;
 mod i18n;
 mod elevate;
 mod fmt;
+mod instance;
 mod render;
 mod sensors;
+mod setup;
 mod taskbar;
 
 use std::cell::RefCell;
-use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::POWERBROADCAST_SETTING;
 use windows::Win32::System::SystemServices::GUID_SESSION_DISPLAY_STATUS;
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation, SetProcessWorkingSetSize,
+    GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation, SetProcessWorkingSetSize,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
     PROCESS_POWER_THROTTLING_STATE,
 };
-use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, ShellExecuteW, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use config::{Config, Style};
@@ -39,10 +41,29 @@ use sensors::{cpu::CpuLoad, disk::Disk, gpu::Gpu, mem, net::Net, History, Snapsh
 
 const TIMER_SAMPLE: usize = 1;
 const TIMER_PLACE: usize = 2;
+/// Hover delay before the card opens, so passing over the strip doesn't flash it.
+const TIMER_HOVER: usize = 3;
+const HOVER_MS: u32 = 350;
+/// One early sample shortly after start, so the strip doesn't show dashes for a whole interval.
+const TIMER_FIRST: usize = 4;
+/// After starting the admin task from the menu: if we're still here when it fires, it didn't take over.
+const TIMER_TAKEOVER: usize = 5;
+const TAKEOVER_MS: u32 = 8000;
 const PLACE_MS: u32 = 3000;
-const WM_APP_MENU: u32 = WM_APP + 1;
+const WM_APP_MENU: u32 = instance::WM_APP_MENU;
 /// The taskbar scan found a new result.
 const WM_APP_SCANNED: u32 = WM_APP + 2;
+/// Offer CPU temperature setup once the strip is visible.
+const WM_APP_OFFER_SETUP: u32 = WM_APP + 3;
+/// The admin task didn't take over: offer setup (repair) instead.
+const WM_APP_TAKEOVER_FAILED: u32 = WM_APP + 4;
+/// Result of the background setup start (wParam: code for `setup::report`).
+const WM_APP_SETUP_DONE: u32 = WM_APP + 5;
+/// Result of the background removal (wParam: `Removal` as a number).
+const WM_APP_REMOVED: u32 = WM_APP + 6;
+const HSHELL_WINDOWCREATED: usize = 1;
+const HSHELL_WINDOWDESTROYED: usize = 2;
+const REPO_URL: &str = "https://github.com/febroine/nabiz";
 /// windows 0.58 doesn't export this constant.
 const MSG_MOUSELEAVE: u32 = 0x02A3;
 
@@ -65,6 +86,8 @@ const ID_AUTOSTART: usize = 401;
 const ID_CPUTEMP: usize = 402;
 const ID_TASKMGR: usize = 403;
 const ID_UNINSTALL: usize = 404;
+const ID_ABOUT: usize = 601;
+const ID_GITHUB: usize = 602;
 const ID_EXIT: usize = 499;
 
 /// An app window opened or closed: the centered icons may have grown.
@@ -73,6 +96,7 @@ static TASKBAR_DIRTY: AtomicBool = AtomicBool::new(true);
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static SHELLHOOK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Accesses the app state. `None` if it's already borrowed (e.g. a synchronous message from SetWindowPos).
@@ -88,7 +112,8 @@ fn log(s: &str) {
     use std::io::Write;
     let p = std::env::temp_dir().join("nabiz.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-        let _ = writeln!(f, "{s}");
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() % 100_000).unwrap_or(0);
+        let _ = writeln!(f, "{ms:>6} {s}");
     }
 }
 
@@ -101,7 +126,7 @@ fn is_admin() -> bool {
 }
 
 fn message(owner: HWND, text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    unsafe { MessageBoxW(owner, &wide(text), w!("Nabiz"), flags) }
+    unsafe { MessageBoxW(owner, &wide(text), w!("Nabiz"), flags | setup::ON_TOP) }
 }
 
 struct App {
@@ -129,9 +154,17 @@ struct App {
     last_pos: RECT,
     last_sig: String,
     hover: bool,
+    /// The mouse is on the strip and the hover timer is running.
+    hover_wait: bool,
     paused: bool,
     /// Drawing deferred because a scan is running.
     pending: bool,
+    /// CPU temperature preference before a menu-started task takeover, restored if it fails.
+    takeover_prev: Option<bool>,
+    /// An uninstall is running in the background: Exit and Uninstall wait for it.
+    removing: bool,
+    /// Sampling skipped because a full-screen app runs.
+    fs_paused: bool,
 }
 
 impl App {
@@ -162,8 +195,12 @@ impl App {
             last_pos: RECT::default(),
             last_sig: String::new(),
             hover: false,
+            hover_wait: false,
             paused: false,
             pending: false,
+            takeover_prev: None,
+            removing: false,
+            fs_paused: false,
         };
         Ok(app)
     }
@@ -174,7 +211,7 @@ impl App {
 
     fn sample(&mut self) {
         let m = mem::sample();
-        let g = if self.cfg.show_gpu || self.hover { self.gpu.read() } else { Default::default() };
+        let g = if self.cfg.show_gpu || self.hover { self.gpu.read(self.hover) } else { Default::default() };
         let (down, up) = match self.net.sample() {
             Some((d, u)) => (Some(d), Some(u)),
             None => (None, None),
@@ -192,17 +229,24 @@ impl App {
             down,
             up,
         };
-        self.hist.push(&self.snap);
+        self.hist.push_sampled(&self.snap, self.cfg.show_gpu || self.hover, self.cfg.show_ssd || self.hover);
     }
 
     // ── Strip window ──
 
-    fn ensure_bar(&mut self) {
+    /// `false`: the strip window couldn't be (re)created right now (a taskbar scan holds the lock).
+    fn ensure_bar(&mut self) -> bool {
         let tb = taskbar::find().unwrap_or_default();
         let alive = unsafe { IsWindow(self.bar).as_bool() };
         if alive && tb == self.tb && (!self.child || unsafe { GetParent(self.bar) }.ok() == Some(tb)) {
-            return;
+            return true;
         }
+        // Creating and reparenting a window into Explorer's taskbar while the scan thread talks to
+        // Explorer through UI Automation can deadlock: wait for the scan to finish.
+        let Ok(_guard) = taskbar::UI_LOCK.try_lock() else {
+            self.pending = true;
+            return false;
+        };
         unsafe {
             if alive {
                 let _ = DestroyWindow(self.bar);
@@ -211,7 +255,7 @@ impl App {
             self.bar = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 w!("NabizBar"),
-                w!(""),
+                w!("Nabiz"),
                 WS_POPUP,
                 0,
                 0,
@@ -238,6 +282,7 @@ impl App {
         self.last_pos = RECT::default();
         self.last_sig.clear();
         self.obstacles_at = None;
+        true
     }
 
     fn scale(&self) -> f32 {
@@ -256,11 +301,14 @@ impl App {
     }
 
     fn redraw(&mut self, force: bool) {
-        self.ensure_bar();
+        if !self.ensure_bar() {
+            return;
+        }
         let scale = self.scale();
         let h = self.tb_height() as f32 / scale;
         let temp_on = self.temp_on();
         let ssd_present = self.disk.as_ref().is_some_and(|d| d.present());
+        let ssd_label = self.disk.as_ref().map(|d| d.label()).unwrap_or("SSD");
         let App { cfg, snap, hist, theme, renderer, bar_surf, gpu, .. } = self;
         let mut metrics = Vec::new();
         if cfg.show_cpu {
@@ -275,19 +323,29 @@ impl App {
         }
         if cfg.show_ssd && ssd_present {
             // Typical NVMe thresholds: warm above 65°, throttling zone above 75°.
-            metrics.push(Metric { label: "SSD", val: None, temp_slot: true, temp: snap.ssd_temp, accent: theme.ssd, hist: &hist.ssd, temp_only: true, limits: (65.0, 75.0) });
+            metrics.push(Metric { label: ssd_label, val: None, temp_slot: true, temp: snap.ssd_temp, accent: theme.ssd, hist: &hist.ssd, temp_only: true, limits: (65.0, 75.0) });
+        }
+        if metrics.is_empty() && !cfg.show_net {
+            // Everything selected became unreadable (e.g. only the disk was shown): never draw an empty strip.
+            metrics.push(Metric { label: "CPU", val: snap.cpu, temp_slot: temp_on, temp: snap.cpu_temp, accent: theme.cpu, hist: &hist.cpu, temp_only: false, limits: (80.0, 90.0) });
         }
         let net = cfg.show_net.then(|| (fmt::rate(snap.down), fmt::rate(snap.up), &hist.down, &hist.up));
         // No need to redraw if the visible text didn't change (except the graph style: it scrolls every tick).
         let mut sig = format!("{:?}|{}|", cfg.style, scale);
         for m in &metrics {
-            sig += &format!("{}{}{}|", m.label, fmt::pct(m.val), fmt::temp(m.temp));
+            // The warning color comes from the exact value, which the rounded text can hide (79.9° and 80.0°).
+            let level = m.temp.map_or(0, |t| (t >= m.limits.0) as u8 + (t >= m.limits.1) as u8);
+            sig += &format!("{}{}{}{}|", m.label, fmt::pct(m.val), fmt::temp(m.temp), level);
         }
         if let Some((d, u, _, _)) = &net {
             sig += d;
             sig += u;
         }
         if !force && cfg.style != Style::Graphs && sig == self.last_sig {
+            // The strip text is unchanged, but the card shows more (graphs, memory) and keeps moving.
+            if self.hover {
+                self.draw_card();
+            }
             return;
         }
         let data = BarData { metrics, net };
@@ -344,6 +402,19 @@ impl App {
                 _ => spot.tb_rect.right - (300.0 * self.scale()) as i32,
             };
             x = tray_left - (12.0 * self.scale()) as i32 - w;
+            // The centered app group reaches as far right of the center as it does left of it: only
+            // move there if the strip fits between the group and the tray, otherwise stay hidden
+            // rather than cover app buttons.
+            let gap = (12.0 * self.scale()) as i32;
+            let center = (spot.tb_rect.left + spot.tb_rect.right) / 2;
+            let fits = obstacles.apps_left.is_some_and(|l| x >= 2 * center - l + gap);
+            if !fits {
+                unsafe {
+                    let _ = ShowWindow(self.bar, SW_HIDE);
+                }
+                self.last_pos = RECT::default();
+                return;
+            }
         }
         if self.child {
             let mut p = POINT { x, y };
@@ -397,7 +468,15 @@ impl App {
         // Aligned with the strip; kept on screen if the strip is near an edge.
         let x = br.left.clamp(tr.left, (tr.right - cw).max(tr.left));
         let taskbar_on_top = tr.top <= 0 && tr.bottom < 200;
-        let y = if taskbar_on_top { tr.bottom + gap } else { tr.top - ch - gap };
+        let mut y = if taskbar_on_top { tr.bottom + gap } else { tr.top - ch - gap };
+        // A very high display scale can make the card taller than the space above the taskbar:
+        // keep its top on the screen.
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe {
+            if GetMonitorInfoW(MonitorFromWindow(self.tb, MONITOR_DEFAULTTOPRIMARY), &mut mi).as_bool() {
+                y = y.max(mi.rcMonitor.top);
+            }
+        }
         self.card_surf.present(self.card, Some(POINT { x, y }));
         unsafe {
             let _ = SetWindowPos(self.card, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -406,18 +485,38 @@ impl App {
 
     fn hide_card(&mut self) {
         self.hover = false;
+        self.hover_wait = false;
         unsafe {
+            let _ = KillTimer(self.main, TIMER_HOVER);
             let _ = ShowWindow(self.card, SW_HIDE);
         }
+        // The card's pixel buffer is only needed while it's visible.
+        self.card_surf.release();
     }
 
     // ── Timers ──
 
     fn start_timers(&self) {
+        // Coalescable: Windows may batch our wake-ups with others, which saves power.
         unsafe {
-            SetTimer(self.main, TIMER_SAMPLE, self.cfg.interval_ms, None);
-            SetTimer(self.main, TIMER_PLACE, PLACE_MS, None);
+            SetCoalescableTimer(self.main, TIMER_SAMPLE, self.cfg.interval_ms, None, 50);
+            SetCoalescableTimer(self.main, TIMER_PLACE, PLACE_MS, None, 500);
         }
+    }
+
+    /// How many metrics the strip shows; the last one can't be turned off (the strip would vanish).
+    fn visible_count(&self) -> usize {
+        let c = &self.cfg;
+        [
+            c.show_cpu,
+            c.show_gpu && self.gpu.present(),
+            c.show_ram,
+            c.show_ssd && self.disk.as_ref().is_some_and(|d| d.present()),
+            c.show_net,
+        ]
+        .iter()
+        .filter(|v| **v)
+        .count()
     }
 
     fn set_paused(&mut self, paused: bool) {
@@ -429,9 +528,14 @@ impl App {
             if paused {
                 let _ = KillTimer(self.main, TIMER_SAMPLE);
                 let _ = KillTimer(self.main, TIMER_PLACE);
+                // Otherwise the first reading after the pause would average over the whole pause.
+                self.cpu.reset();
+                self.net.reset();
             } else {
                 self.sample();
                 self.start_timers();
+                // The baselines were reset: a real reading follows shortly instead of after a full interval.
+                SetTimer(self.main, TIMER_FIRST, 300, None);
             }
         }
         if !paused {
@@ -456,27 +560,40 @@ impl App {
             let _ = AppendMenuW(m, MF_POPUP, style.0 as usize, &wide(t("Görünüm", "Style")));
 
             let show = CreatePopupMenu().ok()?;
-            item(show, check(self.cfg.show_cpu), ID_SHOW_CPU, t("İşlemci", "Processor"));
-            let gpu_flags = if self.gpu.present() { check(self.cfg.show_gpu) } else { MF_GRAYED };
-            item(show, gpu_flags, ID_SHOW_GPU, t("Ekran kartı", "Graphics card"));
-            item(show, check(self.cfg.show_ram), ID_SHOW_RAM, t("Bellek", "Memory"));
-            let ssd_flags = if self.disk.as_ref().is_some_and(|d| d.present()) { check(self.cfg.show_ssd) } else { MF_GRAYED };
-            item(show, ssd_flags, ID_SHOW_SSD, t("SSD sıcaklığı", "SSD temperature"));
-            item(show, check(self.cfg.show_net), ID_SHOW_NET, t("Ağ hızı", "Network speed"));
+            // The only visible metric is greyed out: turning it off would leave an empty strip.
+            let last = self.visible_count() <= 1;
+            let shown = |on: bool| if on && last { MF_CHECKED | MF_GRAYED } else { check(on) };
+            item(show, shown(self.cfg.show_cpu), ID_SHOW_CPU, t("İşlemci", "Processor"));
+            if self.gpu.present() {
+                item(show, shown(self.cfg.show_gpu), ID_SHOW_GPU, t("Ekran kartı", "Graphics card"));
+            } else {
+                item(show, MF_GRAYED, ID_SHOW_GPU, t("Ekran kartı (bulunamadı)", "Graphics card (not found)"));
+            }
+            item(show, shown(self.cfg.show_ram), ID_SHOW_RAM, t("Bellek", "Memory"));
+            match &self.disk {
+                Some(d) if d.present() => {
+                    let text = if d.solid_state { t("SSD sıcaklığı", "SSD temperature") } else { t("Disk sıcaklığı", "Disk temperature") };
+                    item(show, shown(self.cfg.show_ssd), ID_SHOW_SSD, text);
+                }
+                _ => item(show, MF_GRAYED, ID_SHOW_SSD, t("Disk sıcaklığı (okunamıyor)", "Disk temperature (unavailable)")),
+            }
+            item(show, shown(self.cfg.show_net), ID_SHOW_NET, t("Ağ hızı", "Network speed"));
             let _ = AppendMenuW(m, MF_POPUP, show.0 as usize, &wide(t("Göster", "Show")));
 
             let int = CreatePopupMenu().ok()?;
             item(int, check(self.cfg.interval_ms == 1000), ID_INT_1, t("1 saniye", "1 second"));
             item(int, check(self.cfg.interval_ms == 2000), ID_INT_2, t("2 saniye", "2 seconds"));
             item(int, check(self.cfg.interval_ms == 5000), ID_INT_5, t("5 saniye", "5 seconds"));
-            let _ = AppendMenuW(m, MF_POPUP, int.0 as usize, &wide(t("Yenileme sıklığı", "Refresh rate")));
+            let _ = AppendMenuW(m, MF_POPUP, int.0 as usize, &wide(t("Güncelleme aralığı", "Update interval")));
 
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+            // While an uninstall runs, setup would fight it.
+            let temp_busy = if self.removing { MF_GRAYED } else { MENU_ITEM_FLAGS(0) };
             match self.ctemp.state {
                 TempState::Ok => item(m, check(self.cfg.cpu_temp), ID_CPUTEMP, t("CPU sıcaklığını göster", "Show CPU temperature")),
-                TempState::NoAdmin | TempState::NoDriver => item(m, MF_UNCHECKED, ID_CPUTEMP, t("CPU sıcaklığını etkinleştir…", "Enable CPU temperature…")),
+                TempState::NoAdmin | TempState::NoDriver => item(m, MF_UNCHECKED | temp_busy, ID_CPUTEMP, t("CPU sıcaklığını etkinleştir…", "Enable CPU temperature…")),
                 TempState::Unsupported => item(m, MF_GRAYED, ID_CPUTEMP, t("CPU sıcaklığı bu işlemcide desteklenmiyor", "CPU temperature not supported on this processor")),
-                TempState::Failed => item(m, MF_GRAYED, ID_CPUTEMP, t("CPU sıcaklığı okunamadı", "CPU temperature could not be read")),
+                TempState::Failed => item(m, MF_UNCHECKED | temp_busy, ID_CPUTEMP, t("CPU sıcaklığı okunamadı, onar…", "CPU temperature unavailable, repair…")),
             }
             item(m, check(autostart::run_key_set()), ID_AUTOSTART, t("Windows ile başlat", "Start with Windows"));
             let lang = CreatePopupMenu().ok()?;
@@ -486,8 +603,12 @@ impl App {
             let _ = AppendMenuW(m, MF_POPUP, lang.0 as usize, &wide(t("Dil / Language", "Language / Dil")));
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
             item(m, MF_UNCHECKED, ID_TASKMGR, t("Görev Yöneticisi'ni aç", "Open Task Manager"));
-            item(m, MF_UNCHECKED, ID_UNINSTALL, t("Kaldır…", "Uninstall…"));
-            item(m, MF_UNCHECKED, ID_EXIT, t("Çıkış", "Exit"));
+            let busy = if self.removing { MF_GRAYED } else { MF_UNCHECKED };
+            item(m, busy, ID_UNINSTALL, t("Kaldır…", "Uninstall…"));
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+            item(m, MF_GRAYED, ID_ABOUT, &format!("Nabiz v{}", env!("CARGO_PKG_VERSION")));
+            item(m, MF_UNCHECKED, ID_GITHUB, t("GitHub sayfası…", "GitHub page…"));
+            item(m, busy, ID_EXIT, t("Çıkış", "Exit"));
             Some(m)
         }
     }
@@ -497,11 +618,21 @@ impl App {
             ID_STYLE_TWO => self.cfg.style = Style::TwoRow,
             ID_STYLE_PLAIN => self.cfg.style = Style::Plain,
             ID_STYLE_GRAPHS => self.cfg.style = Style::Graphs,
-            ID_SHOW_CPU => self.cfg.show_cpu ^= true,
-            ID_SHOW_GPU => self.cfg.show_gpu ^= true,
-            ID_SHOW_RAM => self.cfg.show_ram ^= true,
-            ID_SHOW_NET => self.cfg.show_net ^= true,
-            ID_SHOW_SSD => self.cfg.show_ssd ^= true,
+            ID_SHOW_CPU | ID_SHOW_GPU | ID_SHOW_RAM | ID_SHOW_NET | ID_SHOW_SSD => {
+                let c = &mut self.cfg;
+                let v = match id {
+                    ID_SHOW_CPU => &mut c.show_cpu,
+                    ID_SHOW_GPU => &mut c.show_gpu,
+                    ID_SHOW_RAM => &mut c.show_ram,
+                    ID_SHOW_NET => &mut c.show_net,
+                    _ => &mut c.show_ssd,
+                };
+                *v ^= true;
+                if self.visible_count() == 0 {
+                    // Never leave an empty strip.
+                    self.cfg.show_cpu = true;
+                }
+            }
             ID_LANG_AUTO | ID_LANG_TR | ID_LANG_EN => {
                 self.cfg.lang = match id {
                     ID_LANG_TR => Lang::Tr,
@@ -517,13 +648,20 @@ impl App {
                     _ => 5000,
                 };
                 unsafe {
-                    SetTimer(self.main, TIMER_SAMPLE, self.cfg.interval_ms, None);
+                    SetCoalescableTimer(self.main, TIMER_SAMPLE, self.cfg.interval_ms, None, 50);
                 }
             }
+            ID_CPUTEMP if self.removing => return,
             ID_CPUTEMP => return self.cpu_temp_command(),
             ID_AUTOSTART => return self.autostart_command(),
             ID_TASKMGR => open_task_manager(),
+            ID_GITHUB => unsafe {
+                ShellExecuteW(None, w!("open"), &wide(REPO_URL), None, None, SW_SHOWNORMAL);
+                return;
+            },
             ID_UNINSTALL => return self.uninstall(),
+            // Exiting mid-uninstall would skip the Run key and settings cleanup that follows it.
+            ID_EXIT if self.removing => return,
             ID_EXIT => unsafe {
                 let _ = DestroyWindow(self.main);
                 return;
@@ -542,14 +680,32 @@ impl App {
             self.redraw(true);
             return;
         }
-        // Driver or rights missing: run setup again (one UAC prompt).
-        self.cfg.cpu_temp = true;
-        self.cfg.save();
-        if elevate::relaunch_self("/setup") {
-            unsafe {
-                let _ = DestroyWindow(self.main);
-            }
+        // Setup done before: the task starts an elevated Nabiz without a prompt, which replaces us.
+        // If that doesn't work (task disabled or broken), fall through to setup, which repairs it.
+        // Not waited for here: the elevated instance closes us through this thread's message loop.
+        if self.takeover_prev.is_some() {
+            // A takeover is already under way.
+            return;
         }
+        if self.ctemp.state == TempState::NoAdmin && instance::task_ready() {
+            let prev = self.cfg.cpu_temp;
+            self.cfg.cpu_temp = true;
+            self.cfg.save();
+            if autostart::run_task() {
+                self.takeover_prev = Some(prev);
+                unsafe {
+                    SetTimer(self.main, TIMER_TAKEOVER, TAKEOVER_MS, None);
+                }
+                return;
+            }
+            self.cfg.cpu_temp = prev;
+            self.cfg.save();
+        }
+        if !setup::ask(self.main) {
+            return;
+        }
+        // On success the installed copy saves the preference itself; WM_APP_SETUP_DONE reports the rest.
+        setup::start_async(self.main, WM_APP_SETUP_DONE, true);
     }
 
     fn autostart_command(&mut self) {
@@ -561,6 +717,9 @@ impl App {
     }
 
     fn uninstall(&mut self) {
+        if self.removing {
+            return;
+        }
         let r = message(
             self.main,
             t(
@@ -576,16 +735,59 @@ impl App {
         if r != IDYES {
             return;
         }
-        autostart::remove_run_key();
-        if autostart::task_exists() || autostart::installed_exe().is_some_and(|p| p.exists()) {
-            if is_admin() {
-                autostart::remove_task_and_copy();
-            } else if !autostart::remove_task_and_copy_elevated() {
+        if autostart::setup_busy() {
+            message(
+                self.main,
+                t("Şu anda bir Nabiz kurulumu sürüyor. Bitince tekrar dene.", "A Nabiz setup is running right now. Try again when it's done."),
+                MB_ICONINFORMATION,
+            );
+            return;
+        }
+        // The UAC prompt and the removal run on a worker thread; WM_APP_REMOVED finishes up.
+        self.removing = true;
+        let target = self.main.0 as isize;
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let code = match autostart::remove_installed() {
+                autostart::Removal::Done => 0,
+                autostart::Removal::AfterExit => 1,
+                autostart::Removal::Declined => 2,
+                autostart::Removal::Failed => 3,
+            };
+            unsafe {
+                let _ = PostMessageW(HWND(target as _), WM_APP_REMOVED, WPARAM(code), LPARAM(0));
+            }
+        });
+    }
+
+    fn removal_done(&mut self, code: usize) {
+        self.removing = false;
+        match code {
+            2 => {
+                message(self.main, t("Kaldırma iptal edildi; hiçbir şey silinmedi.", "Uninstall was cancelled; nothing was removed."), MB_ICONINFORMATION);
                 return;
             }
+            3 => {
+                message(
+                    self.main,
+                    t(
+                        "Yönetici görevi ya da Program Files\\Nabiz klasörü silinemedi. Nabiz'i kapatıp tekrar dene.",
+                        "Couldn't remove the admin task or the Program Files\\Nabiz folder. Close Nabiz and try again.",
+                    ),
+                    MB_ICONWARNING,
+                );
+                return;
+            }
+            _ => {}
         }
+        autostart::remove_run_key();
         config::wipe();
-        message(self.main, t("Nabiz temizlendi. İndirdiğin exe dosyasını da silebilirsin.", "Nabiz has been removed. You can delete the exe you downloaded as well."), MB_ICONINFORMATION);
+        if code == 0 {
+            message(self.main, t("Nabiz kaldırıldı. İndirdiğin exe dosyasını da silebilirsin.", "Nabiz has been removed. You can delete the exe you downloaded as well."), MB_ICONINFORMATION);
+        }
+        // AfterExit: the folder is deleted as soon as this process is gone.
         unsafe {
             let _ = DestroyWindow(self.main);
         }
@@ -598,74 +800,21 @@ fn open_task_manager() {
     }
 }
 
-/// Elevated: installs PawnIO from its official winget package if it's missing.
-fn install_pawnio() -> Result<(), String> {
-    if CpuTemp::open("").state != TempState::NoDriver {
-        return Ok(());
-    }
-    let status = std::process::Command::new("winget")
-        .args([
-            "install",
-            "--id",
-            "namazso.PawnIO",
-            "-e",
-            "--silent",
-            "--accept-package-agreements",
-            "--accept-source-agreements",
-            "--disable-interactivity",
-        ])
-        .creation_flags(0x0800_0000)
-        .status()
-        .map_err(|e| format!("{}: {e}", t("winget çalıştırılamadı", "Couldn't run winget")))?;
-    if CpuTemp::open("").state == TempState::Ok {
-        Ok(())
-    } else {
-        Err(format!("{} ({:?}).", t("PawnIO kurulamadı, winget çıkış kodu", "PawnIO could not be installed, winget exit code"), status.code()))
-    }
+/// Is the screen taken by a full-screen app (game, video, presentation)? The taskbar is hidden then.
+fn fullscreen() -> bool {
+    matches!(unsafe { SHQueryUserNotificationState() }, Ok(s) if s == QUNS_BUSY || s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE)
 }
 
-/// Elevated (`/setup`): driver, Program Files copy, task and start with Windows.
-fn setup_elevated(cfg: &mut Config) {
-    let first_time = !autostart::task_exists();
-    if let Err(e) = install_pawnio() {
-        message(HWND::default(), &format!("{}\n\n{e}", t("CPU sıcaklığı etkinleştirilemedi.", "Couldn't enable CPU temperature.")), MB_ICONWARNING);
-        return;
-    }
-    match autostart::install_task() {
-        Ok(exe) => {
-            // Turn on start-with-Windows on first setup; later keep the user's choice and update the path.
-            if first_time || autostart::run_key_set() {
-                autostart::set_run_key(&exe);
-            }
-            cfg.cpu_temp = true;
-            cfg.save();
-        }
-        Err(e) => {
-            message(HWND::default(), &format!("{}\n\n{e}", t("Yönetici görevi kurulamadı; CPU sıcaklığı yalnızca bu oturumda görünecek.", "Couldn't create the admin task; CPU temperature will only show in this session.")), MB_ICONWARNING);
-        }
-    }
-}
-
-/// Started unelevated and CPU temperature is wanted: find a way to continue as admin.
-/// `true`: another Nabiz was started, this process should exit.
-fn hand_over_to_admin(cfg: &mut Config) -> bool {
-    let state = CpuTemp::open("").state;
-    if !matches!(state, TempState::NoAdmin | TempState::NoDriver) {
-        return false;
-    }
-    // Setup done and this exe matches the installed copy: start as admin via the task, no UAC.
-    if state == TempState::NoAdmin && autostart::task_exists() && autostart::copy_up_to_date() && autostart::run_task() {
-        log("handed over to task");
+/// WM_SETTINGCHANGE that can affect us: theme colors, taskbar settings, work area.
+fn relevant_setting(wp: WPARAM, lp: LPARAM) -> bool {
+    if wp.0 as u32 == SPI_SETWORKAREA.0 {
         return true;
     }
-    // No setup yet, or this exe is newer: ask once for this exe.
-    let stamp = autostart::exe_stamp();
-    if cfg.setup_asked == stamp {
+    if lp.0 == 0 {
         return false;
     }
-    cfg.setup_asked = stamp;
-    cfg.save();
-    elevate::relaunch_self("/setup")
+    let s = unsafe { PCWSTR(lp.0 as *const u16).to_string() }.unwrap_or_default();
+    matches!(s.as_str(), "ImmersiveColorSet" | "TraySettings" | "WindowsThemeElement")
 }
 
 // ───────────────────────── Window procedures ─────────────────────────
@@ -673,9 +822,62 @@ fn hand_over_to_admin(cfg: &mut Config) -> bool {
 extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let handled = match msg {
         WM_TIMER => with(|a| {
-            if wp.0 == TIMER_SAMPLE {
+            if wp.0 == TIMER_SAMPLE || wp.0 == TIMER_FIRST {
+                if wp.0 == TIMER_FIRST {
+                    unsafe {
+                        let _ = KillTimer(a.main, TIMER_FIRST);
+                    }
+                } else if fullscreen() {
+                    if !a.fs_paused {
+                        // Like a display-off pause: the first reading afterwards mustn't average over it.
+                        a.fs_paused = true;
+                        a.cpu.reset();
+                        a.net.reset();
+                    }
+                    return;
+                } else if a.fs_paused {
+                    a.fs_paused = false;
+                    a.sample();
+                    unsafe {
+                        SetTimer(a.main, TIMER_FIRST, 300, None);
+                    }
+                    return;
+                }
                 a.sample();
-                a.redraw(false);
+                a.redraw(wp.0 == TIMER_FIRST);
+            } else if wp.0 == TIMER_TAKEOVER {
+                unsafe {
+                    let _ = KillTimer(a.main, TIMER_TAKEOVER);
+                }
+                if let Some(prev) = a.takeover_prev.take() {
+                    a.cfg.cpu_temp = prev;
+                    a.cfg.save();
+                    unsafe {
+                        let _ = PostMessageW(a.main, WM_APP_TAKEOVER_FAILED, WPARAM(0), LPARAM(0));
+                    }
+                }
+            } else if wp.0 == TIMER_HOVER {
+                unsafe {
+                    let _ = KillTimer(a.main, TIMER_HOVER);
+                }
+                if a.hover_wait {
+                    a.hover_wait = false;
+                    a.hover = true;
+                    // VRAM is only read while the card is open: read it now so it isn't empty.
+                    a.snap.vram = a.gpu.vram();
+                    // Sensors hidden from the strip aren't sampled: read them now so the card isn't empty.
+                    if !a.cfg.show_gpu {
+                        // Usage after a long pause would be an average over the whole pause: start a
+                        // fresh interval and show it from the next tick (hovering keeps it sampled).
+                        let g = a.gpu.read(false);
+                        a.snap.gpu = None;
+                        a.snap.gpu_temp = g.temp;
+                    }
+                    if !a.cfg.show_ssd {
+                        a.snap.ssd_temp = a.disk.as_mut().and_then(|d| d.read());
+                    }
+                    a.draw_card();
+                }
             } else if wp.0 == TIMER_PLACE {
                 a.ensure_bar();
                 if a.last_sig.is_empty() {
@@ -702,11 +904,60 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             Some(())
         }
+        WM_APP_TAKEOVER_FAILED => {
+            // Task disabled or broken: setup recreates it.
+            if setup::ask(hwnd) {
+                setup::start_async(hwnd, WM_APP_SETUP_DONE, true);
+            }
+            Some(())
+        }
+        WM_APP_SETUP_DONE => {
+            if let setup::Outcome::Failed = setup::report(hwnd, wp.0) {
+                // Offer again at the next start.
+                with(|a| {
+                    a.cfg.setup_asked = 0;
+                    a.cfg.save();
+                });
+            }
+            Some(())
+        }
+        WM_APP_REMOVED => {
+            // Arrives inside a dialog's modal loop while the app state is borrowed: try again later
+            // rather than lose it.
+            if with(|a| a.removal_done(wp.0)).is_none() {
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_REMOVED, wp, lp);
+                }
+            }
+            Some(())
+        }
+        WM_APP_OFFER_SETUP => {
+            // Show the dialog without holding the app state, so the strip keeps updating meanwhile.
+            let Some(main) = with(|a| {
+                a.cfg.setup_asked = autostart::exe_stamp();
+                a.cfg.save();
+                a.main
+            }) else {
+                return LRESULT(0);
+            };
+            let update = setup::is_update();
+            if setup::ask(main) {
+                setup::start_async(main, WM_APP_SETUP_DONE, false);
+            } else if !update {
+                // Declined: don't ask again; the menu still offers it.
+                with(|a| {
+                    a.cfg.cpu_temp = false;
+                    a.cfg.save();
+                });
+            }
+            Some(())
+        }
         WM_APP_SCANNED => with(|a| {
             if a.pending || wp.0 != 0 {
                 a.redraw(true);
             }
         }),
+        WM_SETTINGCHANGE if !relevant_setting(wp, lp) => None,
         WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED => with(|a| {
             a.theme = if taskbar::light_theme() { Theme::light() } else { Theme::dark() };
             a.obstacles_at = None;
@@ -722,6 +973,13 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };
+            Some(())
+        }
+        _ if msg != 0 && msg == SHELLHOOK.with(|c| c.get()) => {
+            // A top-level window appeared or went away: the centered taskbar icons may have moved.
+            if matches!(wp.0 & 0x7FFF, HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED) {
+                TASKBAR_DIRTY.store(true, Ordering::Relaxed);
+            }
             Some(())
         }
         _ if msg != 0 && msg == TASKBAR_CREATED.with(|c| c.get()) => with(|a| {
@@ -742,8 +1000,8 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
     match msg {
         WM_MOUSEMOVE => {
             with(|a| {
-                if !a.hover {
-                    a.hover = true;
+                if !a.hover && !a.hover_wait {
+                    a.hover_wait = true;
                     let mut t = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -752,11 +1010,8 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     };
                     unsafe {
                         let _ = TrackMouseEvent(&mut t);
+                        SetTimer(a.main, TIMER_HOVER, HOVER_MS, None);
                     }
-                    if a.snap.cpu.is_none() {
-                        a.sample();
-                    }
-                    a.draw_card();
                 }
             });
             LRESULT(0)
@@ -788,37 +1043,7 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
     }
 }
 
-unsafe extern "system" fn on_window_event(_: HWINEVENTHOOK, _: u32, hwnd: HWND, obj: i32, child: i32, _: u32, _: u32) {
-    // Top-level windows only: a new icon may have appeared on the taskbar.
-    if obj == OBJID_WINDOW.0 && child == CHILDID_SELF as i32 && !hwnd.is_invalid() && GetAncestor(hwnd, GA_ROOT) == hwnd {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        if ex & WS_EX_TOOLWINDOW.0 == 0 {
-            TASKBAR_DIRTY.store(true, Ordering::Relaxed);
-        }
-    }
-}
-
 // ───────────────────────── Entry point ─────────────────────────
-
-fn single_instance() -> Option<HANDLE> {
-    for tries in 0..40 {
-        unsafe {
-            let m = CreateMutexW(None, true, w!("Local\\Nabiz.Single")).ok()?;
-            if windows::Win32::Foundation::GetLastError() != windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
-                return Some(m);
-            }
-            let _ = windows::Win32::Foundation::CloseHandle(m);
-            if tries == 0 {
-                // Started again: close the old instance and take over (updates work this way too).
-                if let Ok(old) = FindWindowW(w!("NabizMain"), None) {
-                    let _ = PostMessageW(old, WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    None
-}
 
 fn eco_mode() {
     // Tell Windows this process may run in the background on efficient cores at low clocks (EcoQoS).
@@ -844,15 +1069,45 @@ fn main() {
     log("start");
     let mut cfg = Config::load();
     i18n::apply(cfg.lang);
-    // Started unelevated with CPU temperature wanted: hand over to an elevated instance.
-    // Before the single-instance check: the new instance closes the old one itself.
-    if !is_admin() && cfg.cpu_temp && hand_over_to_admin(&mut cfg) {
+    // Elevated setup from the installed copy. Before taking over, so the running strip stays
+    // visible while PawnIO installs.
+    // Held until this instance has taken over (see below).
+    let mut setup_lock = None;
+    if is_admin() && has("/setup") {
+        let Some(lock) = setup::run_elevated(&mut cfg, &args) else { return };
+        setup_lock = Some(lock);
+        // The running instance may have changed settings during the download.
+        cfg = Config::load();
+        i18n::apply(cfg.lang);
+    }
+    // Started unelevated with CPU temperature wanted and setup done: the task starts the elevated copy.
+    if !is_admin() && cfg.cpu_temp && !has("/from-task") && instance::hand_over_to_task() {
+        log("handed over to task");
         return;
     }
-    let Some(_mutex) = single_instance() else { log("mutex: busy"); return };
+    let Some(_mutex) = instance::acquire(is_admin() && has("/setup")) else { log("already running"); return };
     log("mutex ok");
-    if is_admin() && has("/setup") {
-        setup_elevated(&mut cfg);
+    drop(setup_lock);
+    // Not while another account's setup runs: it may need its moved-aside copy for a rollback.
+    if is_admin() && autostart::running_installed() && !autostart::setup_busy() {
+        autostart::cleanup_old_copies();
+    }
+    // A portable build replaced another one: keep "Start with Windows" pointing at an exe that exists
+    // and is current (an old copy started by hand doesn't take it over).
+    if autostart::run_key_set() && !autostart::running_installed() {
+        let target = autostart::run_key_path();
+        let stale = target.as_ref().is_none_or(|p| !p.exists());
+        // A different, older build (e.g. "nabiz.exe" while this is a newer "nabiz (1).exe").
+        let mtime = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let newer = match (&target, std::env::current_exe().ok()) {
+            (Some(t), Some(me)) => !autostart::same_contents(t, &me) && mtime(&me) > mtime(t),
+            _ => false,
+        };
+        if stale || newer || instance::REPLACED_OTHER_BUILD.load(Ordering::Relaxed) {
+            if let Some(exe) = autostart::startup_exe() {
+                autostart::set_run_key(&exe);
+            }
+        }
     }
 
     eco_mode();
@@ -892,7 +1147,12 @@ fn main() {
         TASKBAR_CREATED.with(|c| c.set(tc));
         // While elevated, let Explorer's (lower-integrity) broadcasts reach us.
         // WM_CLOSE: so a restarted (possibly lower-integrity) instance can close us.
-        for m in [tc, WM_SETTINGCHANGE, WM_DISPLAYCHANGE, WM_CLOSE] {
+        // Window created/destroyed notifications from the shell (cheaper than a system-wide event hook).
+        let sh = RegisterWindowMessageW(w!("SHELLHOOK"));
+        SHELLHOOK.with(|c| c.set(sh));
+        let _ = RegisterShellHookWindow(main);
+        // WM_APP_MENU: a second start (possibly unelevated) opens our menu.
+        for m in [tc, sh, WM_SETTINGCHANGE, WM_DISPLAYCHANGE, WM_CLOSE, WM_APP_MENU] {
             let _ = ChangeWindowMessageFilterEx(main, m, MSGFLT_ALLOW, None);
         }
         let _ = windows::Win32::System::Power::RegisterPowerSettingNotification(
@@ -900,7 +1160,6 @@ fn main() {
             &GUID_SESSION_DISPLAY_STATUS,
             DEVICE_NOTIFY_WINDOW_HANDLE,
         );
-        SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, None, Some(on_window_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
         log("windows created");
         let app = match App::new(inst, main, card) {
@@ -918,6 +1177,12 @@ fn main() {
             a.redraw(true);
             log(&format!("drawn {}x{}", a.bar_surf.w, a.bar_surf.h));
             a.start_timers();
+            SetTimer(a.main, TIMER_FIRST, 300, None);
+            // First setup when CPU temperature is wanted; an update of the installed copy in any case.
+            let offer = (a.cfg.cpu_temp && setup::needed(a.ctemp.state)) || setup::is_update();
+            if !is_admin() && a.cfg.setup_asked != autostart::exe_stamp() && offer {
+                let _ = PostMessageW(a.main, WM_APP_OFFER_SETUP, WPARAM(0), LPARAM(0));
+            }
             if std::env::var_os("NABIZ_SHOW_CARD").is_some() {
                 // Testing: show the card without the mouse.
                 a.hover = true;

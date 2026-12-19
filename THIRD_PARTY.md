@@ -10,8 +10,11 @@ at build time.
 - `release_0_2_12.zip` SHA-256: `09698897ce19b92f1043a2e322cfcf0b1fe823e0b576971b178a65244fb0af9d`
   (matches the digest on the GitHub release page)
 
-The PawnIO driver itself is not part of Nabiz; on first-run setup the official `namazso.PawnIO`
-package is installed through winget.
+The PawnIO driver itself is not part of Nabiz. If it isn't installed, first-run setup downloads the
+official signed installer and runs it only if its SHA-256 matches the pinned value:
+
+- `https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe`
+- SHA-256: `1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032`
 
 ## Rust crates
 

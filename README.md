@@ -1,80 +1,185 @@
-# Nabiz: lightweight Windows 11 taskbar system monitor
+<div align="center">
+
+# Nabiz
+
+**A lightweight system monitor that lives on the Windows 11 taskbar.**<br>
+CPU, GPU & SSD temperature · CPU / GPU / RAM usage · live network speed
+
+[![Latest release](https://img.shields.io/github/v/release/febroine/nabiz?label=release&color=4FD1C5)](https://github.com/febroine/nabiz/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/febroine/nabiz/total?color=4FD1C5)](https://github.com/febroine/nabiz/releases)
+[![Windows 11](https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white)](#requirements)
+[![Rust](https://img.shields.io/badge/made%20with-Rust-B7410E?logo=rust&logoColor=white)](#building-from-source)
+[![License: MIT](https://img.shields.io/github/license/febroine/nabiz?color=555)](LICENSE)
 
 **English** · [Türkçe](README.tr.md)
 
-Show **CPU temperature, GPU temperature, SSD temperature**, CPU / GPU / RAM usage and
-**live network speed** right on the Windows 11 taskbar, in the empty corner left of the centered icons.
-A native Rust app: ~13 MB of RAM, practically 0% CPU, no Electron, no .NET, no telemetry.
-An alternative to TrafficMonitor, NetSpeedMonitor or a HWiNFO tray setup.
+<a href="https://github.com/febroine/nabiz/releases/latest/download/nabiz.exe"><img alt="Download nabiz.exe" src="https://img.shields.io/badge/Download-nabiz.exe-2EA043?style=for-the-badge&logo=github&logoColor=white"></a>
 
-![Nabiz on the Windows 11 taskbar: CPU 70°, GPU 43°, RAM, SSD 33° and network speed](docs/strip.png)
+<sub>One ~540 KB file · no installer · ~13 MB RAM · ~0% CPU</sub>
 
-The name comes from Turkish *nabız* (pronounced "nah-buz"), meaning "pulse".
+<br>
 
-## Why?
+<img src="docs/card-en.png" alt="Nabiz on the Windows 11 taskbar with its detail card open: CPU, GPU, storage, memory and network" width="360">
 
-- **Light:** a single ~500 KB Rust executable. Measured load: about 0.01% of a 16-thread CPU and
-  ~13 MB of private memory. It redraws only when a visible number changes, stops sampling while the
-  screen is off and marks itself as an efficiency-mode (EcoQoS) process.
-- **Looks native:** two rows in the same rhythm as the clock, Segoe UI Variable, light / dark theme
-  colors. Temperatures turn orange at 80° and red at 90° (SSD: 65° / 75°).
-- **Three styles:** two rows + level bar (default), plain text, sparklines. Right-click → Style.
-- **Detail card on hover:** the last two minutes as graphs, CPU and GPU names, video memory,
-  memory amount, SSD model. The card is as wide as the strip on the taskbar.
-- **Turkish and English:** follows the Windows display language; right-click → Language to change it.
-- **Clean uninstall:** right-click → Uninstall… removes the autostart entry, the scheduled task, the
-  Program Files copy and the settings.
+</div>
 
-## Usage
+<br>
 
-Run `nabiz.exe`. Left-click opens Task Manager, right-click opens the settings.
+Nabiz puts your PC's vitals in the empty corner to the left of the centered taskbar icons, where
+they're always in sight but never in the way. It's a native Rust app with no Electron, no .NET, no
+background services and no telemetry: a lightweight alternative to TrafficMonitor, NetSpeedMonitor or
+a HWiNFO tray setup.
 
-### CPU temperature
+> The name comes from the Turkish *nabız* (pronounced "nah-buz"), meaning "pulse".
 
-On Windows the CPU temperature can only be read with a kernel driver. Nabiz uses
-[PawnIO](https://pawnio.eu), a signed, open-source driver also used by LibreHardwareMonitor and FanControl.
+## Contents
 
-On first start Nabiz asks for administrator permission **once** (a single UAC prompt) and then:
+- [Highlights](#highlights)
+- [Get started](#get-started)
+- [Styles](#styles)
+- [What it measures](#what-it-measures)
+- [Settings](#settings)
+- [FAQ](#faq)
+- [Uninstall](#uninstall)
+- [Building from source](#building-from-source)
 
-1. installs PawnIO from its official winget package, if it isn't installed yet,
-2. copies itself to `Program Files\Nabiz` (a folder ordinary programs can't modify),
-3. creates a scheduled task that starts that copy as administrator without a prompt,
-4. turns on "Start with Windows".
+## Highlights
 
-After that Nabiz starts with no prompts. If you decline the UAC prompt, Nabiz won't ask again for
-the same version and simply runs without CPU temperature.
+|  |  |
+|---|---|
+| 🪶 **Truly light** | ~0.01% of a 16-thread CPU and ~13 MB of private memory, measured. Redraws only when a visible number changes, pauses while the screen is off or a full-screen app runs, and runs as an efficiency-mode (EcoQoS) process. |
+| 🌡️ **Temperatures included** | CPU (Intel & AMD Ryzen), GPU (any vendor) and NVMe SSD temperatures. Values turn orange and then red as they heat up. |
+| 🎨 **Looks like part of Windows** | Segoe UI Variable, the clock's two-row rhythm, light and dark theme colors, three styles to choose from. |
+| 🔎 **Detail card on hover** | Graphs of the last 60 readings, CPU and GPU model, video memory, memory in GB, SSD model. |
+| 🌍 **English & Turkish** | Follows the Windows display language; switch any time from the menu. |
+| 🧹 **Leaves nothing behind** | *Uninstall…* in the menu removes the autostart entry, the scheduled task, the installed copy and the settings. |
 
-Supported processors: Intel Core (via MSR) and AMD Ryzen / Zen family (via SMN).
+## Get started
 
-### GPU
+### Requirements
 
-Only Windows' own interfaces are used, so it works with any vendor and loads no extra libraries:
+- Windows 11 (x64) with the taskbar at the bottom and its icons centered
+- For CPU temperature: an Intel Core or AMD Ryzen (Zen) processor and an administrator account
 
-- **Which card:** DXGI (the hardware adapter with the most dedicated memory).
-- **Temperature:** D3DKMT adapter performance data, when the driver reports it (WDDM 2.4+).
-- **Usage and video memory:** Windows' GPU performance counters, computed like Task Manager
-  (the busiest engine).
+### First run
 
-### SSD temperature
+1. **[Download `nabiz.exe`](https://github.com/febroine/nabiz/releases/latest/download/nabiz.exe)** and run it.
+   No installation needed: the strip appears on the taskbar right away.
+2. Windows may show **"Windows protected your PC"** because the exe isn't code-signed yet. Click
+   **More info → Run anyway**. You can check the file against the SHA-256 on the release page first.
+3. Nabiz then offers to set up **CPU temperature**. If you agree and approve the single UAC prompt, it:
+   - copies itself to `C:\Program Files\Nabiz`, a folder ordinary programs can't modify,
+   - installs the signed, open-source [PawnIO](https://pawnio.eu) driver if it isn't there yet,
+   - adds a scheduled task that starts Nabiz as administrator **without asking again**,
+   - turns on *Start with Windows* (you can turn it off in the menu).
 
-Read from the SMART / health log of the disk Windows is installed on (NVMe), or Windows' generic
-storage temperature query for other disks. No driver or administrator permission needed. Read every
-10 seconds so the drive can stay in its power-saving states.
+   Choose **No** and Nabiz keeps working without CPU temperature. You can enable it later from the menu.
 
-## Building
+**Mouse:** hover over the strip for the detail card · left-click opens Task Manager · right-click opens the menu.
 
-```
+## Styles
+
+Right-click → **Style**.
+
+| Two rows + bar (default) | Plain text | Sparklines |
+|:---:|:---:|:---:|
+| <img src="docs/style-tworow.png" alt="Two rows with a level bar" width="270"> | <img src="docs/style-plain.png" alt="Plain text" width="270"> | <img src="docs/style-graphs.png" alt="Sparklines" width="270"> |
+| Value on top, label and temperature below, a thin level bar on the left | The most compact: one line per metric | A small graph behind each value |
+
+## What it measures
+
+| Metric | Source | Admin? |
+|---|---|:---:|
+| CPU usage | Windows system times | No |
+| CPU temperature | [PawnIO](https://pawnio.eu) driver: Intel MSR, AMD SMN (Ryzen / Zen) | Yes, set up once |
+| GPU usage & video memory | Windows GPU performance counters, computed like Task Manager | No |
+| GPU temperature | D3DKMT adapter data, when the driver reports it (WDDM 2.4+) | No |
+| Memory | Windows memory status | No |
+| SSD temperature | NVMe health log of the Windows drive; generic storage query for other disks | No |
+| Network speed | Byte counters of physical network adapters (VPN and virtual adapters are skipped) | No |
+
+Temperature colors: CPU and GPU turn orange at 80 °C and red at 90 °C; SSD at 65 °C and 75 °C.
+
+## Settings
+
+Everything is in the right-click menu and saved under `HKCU\Software\Nabiz`:
+
+- **Style**: two rows + bar, plain text, sparklines
+- **Show**: processor, graphics card, memory, SSD temperature, network speed
+- **Update interval**: 1, 2 or 5 seconds
+- **Show CPU temperature** / **Enable CPU temperature…**
+- **Start with Windows**
+- **Language**: automatic, Türkçe, English
+
+## FAQ
+
+<details>
+<summary><b>Why does CPU temperature need administrator rights and a driver?</b></summary>
+<br>
+Windows has no public API for CPU temperature. The sensor registers can only be read from kernel
+mode, so every monitor (HWiNFO, LibreHardwareMonitor, FanControl…) uses a driver. Nabiz uses PawnIO,
+a signed open-source driver that only runs small signed modules; Nabiz embeds two of them, one for
+Intel and one for AMD, and can only do what those allow. Opening the driver needs administrator
+rights, which is why a scheduled task starts Nabiz elevated without a prompt after the one-time setup.
+</details>
+
+<details>
+<summary><b>Is the PawnIO download safe?</b></summary>
+<br>
+Setup downloads the official installer from PawnIO's GitHub releases over HTTPS into the admin-only
+<code>Program Files\Nabiz</code> folder and runs it only if its SHA-256 matches the value pinned in
+the source code. The pinned URL and hash are listed in <a href="THIRD_PARTY.md">THIRD_PARTY.md</a>.
+</details>
+
+<details>
+<summary><b>The strip doesn't show up, or it's in a different place.</b></summary>
+<br>
+Nabiz uses the empty space left of the centered icons. With many open apps, or with left-aligned
+icons, it moves next to the notification area instead. Vertical taskbars and taskbars on secondary
+monitors aren't supported yet. If there's no room on either side, the strip hides until apps are
+closed rather than cover their buttons. Running <code>nabiz.exe</code> again while it's running opens
+its menu at the mouse pointer, so the settings are always reachable.
+</details>
+
+<details>
+<summary><b>The GPU temperature or SSD temperature is missing.</b></summary>
+<br>
+GPU temperature appears only if the graphics driver reports it to Windows (most current NVIDIA, AMD
+and Intel drivers do). SSD temperature is read from the drive Windows is installed on; some USB
+enclosures and RAID controllers don't pass it through. The menu greys out what can't be read.
+</details>
+
+<details>
+<summary><b>How do I update?</b></summary>
+<br>
+Download the new <code>nabiz.exe</code> and run it. It replaces the running copy and, if CPU
+temperature is set up, offers to update the installed copy (one UAC prompt).
+</details>
+
+<details>
+<summary><b>Something isn't right. How do I get a log?</b></summary>
+<br>
+Set the environment variable <code>NABIZ_LOG=1</code> and start Nabiz: it writes
+<code>%TEMP%\nabiz.log</code>. Please attach it to a <a href="https://github.com/febroine/nabiz/issues">GitHub issue</a>.
+</details>
+
+## Uninstall
+
+Right-click → **Uninstall…**. This removes the autostart entry, the scheduled task, the
+`Program Files\Nabiz` copy and the settings, then closes Nabiz. Delete the `nabiz.exe` you downloaded
+afterwards.
+
+PawnIO is a separate program that other tools may use too. If nothing else needs it, remove it from
+**Settings → Apps → Installed apps**.
+
+## Building from source
+
+```sh
 cargo build --release
 ```
 
-Stable Rust; builds with the `x86_64-pc-windows-gnu` or `-msvc` targets.
-
-Start with the `NABIZ_LOG=1` environment variable to write a log to `%TEMP%\nabiz.log`.
-
-## Known limitations
-
-- Vertical taskbars and taskbars on secondary monitors aren't supported yet.
-- If the taskbar icons are left-aligned, the strip moves to the left of the notification area.
+Stable Rust, `x86_64-pc-windows-msvc` or `x86_64-pc-windows-gnu`. The exe ends up in
+`target/release/nabiz.exe`. Run the tests with `cargo test --release`.
 
 ## License
 
