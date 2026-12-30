@@ -6,6 +6,7 @@ mod i18n;
 mod elevate;
 mod fmt;
 mod instance;
+mod launch;
 mod render;
 mod sensors;
 mod setup;
@@ -1065,6 +1066,7 @@ fn eco_mode() {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let has = |a: &str| args.iter().any(|x| x.eq_ignore_ascii_case(a));
+    let open_menu = launch::opens_existing_menu(&args);
 
     log("start");
     let mut cfg = Config::load();
@@ -1081,11 +1083,11 @@ fn main() {
         i18n::apply(cfg.lang);
     }
     // Started unelevated with CPU temperature wanted and setup done: the task starts the elevated copy.
-    if !is_admin() && cfg.cpu_temp && !has("/from-task") && instance::hand_over_to_task() {
+    if !is_admin() && cfg.cpu_temp && !has("/from-task") && instance::hand_over_to_task(open_menu) {
         log("handed over to task");
         return;
     }
-    let Some(_mutex) = instance::acquire(is_admin() && has("/setup")) else { log("already running"); return };
+    let Some(_mutex) = instance::acquire(is_admin() && has("/setup"), open_menu) else { log("already running"); return };
     log("mutex ok");
     drop(setup_lock);
     // Not while another account's setup runs: it may need its moved-aside copy for a rollback.
@@ -1109,6 +1111,8 @@ fn main() {
             }
         }
     }
+    // Migrate existing Run entries even when no executable retargeting was needed.
+    autostart::migrate_run_key();
 
     eco_mode();
     unsafe {

@@ -94,8 +94,8 @@ fn process_elevated(pid: u32) -> Option<bool> {
 /// Opens the right-click menu of the running instance (shared with `main`).
 pub const WM_APP_MENU: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
-/// A second start of the same build: open the running instance's menu at the cursor instead of
-/// doing nothing. That's also the way back to the settings when the strip is hidden (full taskbar).
+/// A manual second start of the same build: open the running instance's menu at the cursor.
+/// That's also the way back to the settings when the strip is hidden (full taskbar).
 fn show_running_menu(hwnd: HWND, pid: u32) {
     use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
     unsafe {
@@ -119,8 +119,9 @@ fn should_replace(pid: u32) -> bool {
 
 /// Takes the single-instance mutex, closing a running instance if this one should replace it.
 /// `force`: always replace (a finished setup: the running instance has stale sensor state).
+/// `open_menu`: a manual launch may open the existing instance; background launches stay silent.
 /// `None`: this process should exit.
-pub fn acquire(force: bool) -> Option<HANDLE> {
+pub fn acquire(force: bool, open_menu: bool) -> Option<HANDLE> {
     let mut asked_to_close = false;
     for _ in 0..400 {
         unsafe {
@@ -136,7 +137,9 @@ pub fn acquire(force: bool) -> Option<HANDLE> {
             if !asked_to_close {
                 if let Some((hwnd, pid)) = running_window() {
                     if !force && !should_replace(pid) {
-                        show_running_menu(hwnd, pid);
+                        if open_menu {
+                            show_running_menu(hwnd, pid);
+                        }
                         return None;
                     }
                     // Can fail while its message filter isn't set up yet: then try again.
@@ -164,19 +167,19 @@ pub fn task_ready() -> bool {
 
 /// Unelevated start with CPU temperature wanted and setup done: start the elevated copy through the
 /// task (no UAC) and check that it really came up. `true`: this process should exit.
-pub fn hand_over_to_task() -> bool {
+pub fn hand_over_to_task(open_menu: bool) -> bool {
     if CpuTemp::open("").state != State::NoAdmin || !task_ready() {
         return false;
     }
     if matches!(running(), Running::Elevated) {
-        // Already running as admin: a second start of the same build does nothing; a different build
-        // goes on to replace it.
+        // Already running as admin: a second start of the same build exits (show the menu only
+        // for a manual launch); a different build goes on to replace it.
         let win = running_window();
         let same = win
             .and_then(|(_, pid)| process_image(pid))
             .zip(std::env::current_exe().ok())
             .is_some_and(|(img, me)| autostart::same_contents(&img, &me));
-        if let (true, Some((hwnd, pid))) = (same, win) {
+        if let (true, true, Some((hwnd, pid))) = (open_menu, same, win) {
             show_running_menu(hwnd, pid);
         }
         return same;

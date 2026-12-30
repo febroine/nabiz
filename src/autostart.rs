@@ -39,17 +39,32 @@ pub fn run_key_set() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, NAME, RRF_RT_REG_SZ, None, None, None) }.is_ok()
 }
 
-/// The exe the Run value starts (quotes removed).
-pub fn run_key_path() -> Option<PathBuf> {
+/// Raw Run value, including the launch argument when present.
+fn run_key_command() -> Option<String> {
     let mut b = [0u16; 1024];
     let mut n = (b.len() * 2) as u32;
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, NAME, RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as *mut _), Some(&mut n)) }.ok().ok()?;
-    let s = String::from_utf16_lossy(&b[..(n as usize / 2).saturating_sub(1)]);
-    Some(PathBuf::from(s.trim().trim_matches('"')))
+    Some(String::from_utf16_lossy(&b[..(n as usize / 2).saturating_sub(1)]))
+}
+
+/// The executable, without quotes or the startup argument.
+pub fn run_key_path() -> Option<PathBuf> {
+    let command = run_key_command()?;
+    crate::launch::parse_run_command(&command).map(|(path, _)| PathBuf::from(path))
+}
+
+/// Upgrade old path-only entries without enabling startup for users who disabled it.
+/// Preserve the target chosen by the existing update/installation logic.
+pub fn migrate_run_key() {
+    if let Some(command) = run_key_command() {
+        if let Some((path, true)) = crate::launch::parse_run_command(&command) {
+            set_run_key(Path::new(path));
+        }
+    }
 }
 
 pub fn set_run_key(exe: &Path) {
-    let v: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain([0]).collect();
+    let v: Vec<u16> = crate::launch::run_command(&exe.to_string_lossy()).encode_utf16().chain([0]).collect();
     unsafe {
         let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ.0, Some(v.as_ptr() as *const _), (v.len() * 2) as u32);
     }
