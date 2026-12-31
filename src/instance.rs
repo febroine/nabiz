@@ -177,6 +177,16 @@ pub fn task_ready() -> bool {
     autostart::task_exists() && (autostart::running_installed() || autostart::copy_up_to_date())
 }
 
+/// The running instance, if it's elevated and the same build as this one.
+fn running_same_build_elevated() -> Option<(HWND, u32)> {
+    if !matches!(running(), Running::Elevated) {
+        return None;
+    }
+    let (hwnd, pid) = running_window()?;
+    let same = autostart::same_contents(&process_image(pid)?, &std::env::current_exe().ok()?);
+    same.then_some((hwnd, pid))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum HandOver {
     /// Not applicable: start normally.
@@ -194,19 +204,12 @@ pub fn hand_over_to_task() -> HandOver {
     if CpuTemp::open("").state != State::NoAdmin || !task_ready() {
         return HandOver::No;
     }
-    if matches!(running(), Running::Elevated) {
-        // Already running as admin: a second start of the same build does nothing; a different build
-        // goes on to replace it.
-        let win = running_window();
-        let same = win
-            .and_then(|(_, pid)| process_image(pid))
-            .zip(std::env::current_exe().ok())
-            .is_some_and(|(img, me)| autostart::same_contents(&img, &me));
-        if let (true, Some((hwnd, pid))) = (same, win) {
-            show_running_menu(hwnd, pid);
-        }
-        return if same { HandOver::Done } else { HandOver::No };
+    if let Some((hwnd, pid)) = running_same_build_elevated() {
+        // Already running as admin: this is a second start.
+        show_running_menu(hwnd, pid);
+        return HandOver::Done;
     }
+    // (A different build running as admin is replaced by the copy the task starts.)
     // If the task doesn't bring up Nabiz, carry on unelevated (without CPU temperature).
     start_task_and_wait()
 }
@@ -218,7 +221,7 @@ fn start_task_and_wait() -> HandOver {
     }
     for _ in 0..40 {
         std::thread::sleep(Duration::from_millis(150));
-        if matches!(running(), Running::Elevated) {
+        if running_same_build_elevated().is_some() {
             return HandOver::Done;
         }
     }
