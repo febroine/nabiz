@@ -1,5 +1,6 @@
+use std::ptr::{addr_of, NonNull};
 use std::time::{Duration, Instant};
-use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2};
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
@@ -35,10 +36,14 @@ impl Net {
         into.clear();
         unsafe {
             let mut t: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
-            if GetIfTable2(&mut t).is_err() || t.is_null() {
+            if GetIfTable2(&mut t).is_err() {
                 return false;
             }
-            let rows = std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize);
+            let Some(table) = NonNull::new(t) else { return false };
+            let t = table.as_ptr();
+            // `Table` is declared with one row but holds `NumEntries`: take its address without a
+            // reference to the one-row array, which wouldn't cover the others.
+            let rows = std::slice::from_raw_parts(addr_of!((*t).Table).cast::<MIB_IF_ROW2>(), (*t).NumEntries as usize);
             for r in rows {
                 let flags = r.InterfaceAndOperStatusFlags._bitfield;
                 if r.Type == IF_TYPE_SOFTWARE_LOOPBACK
@@ -87,5 +92,21 @@ impl Net {
         self.at = Some(now);
         self.value = r;
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_interface_table() {
+        let mut rows = Vec::new();
+        assert!(Net::read(&mut rows));
+        // Every interface once (there may be none, e.g. in a virtual machine).
+        let n = rows.len();
+        rows.sort();
+        rows.dedup_by_key(|r| r.0);
+        assert_eq!(rows.len(), n);
     }
 }
