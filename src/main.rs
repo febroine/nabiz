@@ -83,6 +83,7 @@ const ID_INT_1: usize = 301;
 const ID_INT_2: usize = 302;
 const ID_INT_5: usize = 303;
 const ID_AUTOSTART: usize = 401;
+const ID_ALL_DISPLAYS: usize = 405;
 const ID_CPUTEMP: usize = 402;
 const ID_TASKMGR: usize = 403;
 const ID_UNINSTALL: usize = 404;
@@ -129,13 +130,143 @@ fn message(owner: HWND, text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESUL
     unsafe { MessageBoxW(owner, &wide(text), w!("Nabiz"), flags | setup::ON_TOP) }
 }
 
+/// The strip on one taskbar.
+struct Strip {
+    /// The taskbar; invalid while Explorer isn't running.
+    tb: HWND,
+    bar: HWND,
+    child: bool,
+    surf: Surface,
+    last_pos: RECT,
+    last_sig: String,
+}
+
+impl Strip {
+    /// Called while holding `UI_LOCK`.
+    fn create(inst: HINSTANCE, tb: HWND) -> Self {
+        let mut child = false;
+        let bar = unsafe {
+            let bar = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("NabizBar"),
+                w!("Nabiz"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                inst,
+                None,
+            )
+            .unwrap_or_default();
+            if !tb.is_invalid() {
+                // As a child of the taskbar we hide/show with it and stay on top of it.
+                SetWindowLongPtrW(bar, GWL_STYLE, (WS_CHILD | WS_CLIPSIBLINGS).0 as isize);
+                if SetParent(bar, tb).is_ok() {
+                    child = true;
+                } else {
+                    SetWindowLongPtrW(bar, GWL_STYLE, WS_POPUP.0 as isize);
+                    SetWindowLongPtrW(bar, GWL_EXSTYLE, (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST).0 as isize);
+                }
+            }
+            bar
+        };
+        Self { tb, bar, child, surf: Surface::new(), last_pos: RECT::default(), last_sig: String::new() }
+    }
+
+    /// Does the window exist, and is it on this taskbar?
+    fn is_on(&self, tb: HWND) -> bool {
+        unsafe { tb == self.tb && IsWindow(self.bar).as_bool() && (!self.child || GetParent(self.bar).ok() == Some(tb)) }
+    }
+
+    /// Called while holding `UI_LOCK`.
+    fn destroy(&self) {
+        unsafe {
+            if IsWindow(self.bar).as_bool() {
+                let _ = DestroyWindow(self.bar);
+            }
+        }
+    }
+
+    fn scale(&self) -> f32 {
+        let dpi = if self.tb.is_invalid() { 96 } else { unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.tb) } };
+        dpi.max(96) as f32 / 96.0
+    }
+
+    fn tb_height(&self) -> i32 {
+        let mut r = RECT::default();
+        unsafe {
+            if self.tb.is_invalid() || GetWindowRect(self.tb, &mut r).is_err() {
+                return 48;
+            }
+        }
+        (r.bottom - r.top).min(r.right - r.left)
+    }
+
+    /// Called while holding `UI_LOCK`.
+    fn place(&mut self) {
+        if self.tb.is_invalid() {
+            return;
+        }
+        let obstacles = taskbar::obstacles(self.tb);
+        let w = self.surf.w;
+        let Some(spot) = taskbar::spot(self.tb, &obstacles, w) else {
+            log("spot: none");
+            unsafe {
+                let _ = ShowWindow(self.bar, SW_HIDE);
+            }
+            return;
+        };
+        let (mut x, mut y) = (spot.x, spot.y);
+        if spot.max_w < w {
+            // No room on the left (many open apps): move to the left of the notification area.
+            let tray_left = taskbar::tray_left(self.tb, &spot.tb_rect, &obstacles, self.scale());
+            x = tray_left - (12.0 * self.scale()) as i32 - w;
+            // The centered app group reaches as far right of the center as it does left of it: only
+            // move there if the strip fits between the group and the tray, otherwise stay hidden
+            // rather than cover app buttons.
+            let gap = (12.0 * self.scale()) as i32;
+            let center = (spot.tb_rect.left + spot.tb_rect.right) / 2;
+            let fits = obstacles.apps_left.is_some_and(|l| x >= 2 * center - l + gap);
+            if !fits {
+                unsafe {
+                    let _ = ShowWindow(self.bar, SW_HIDE);
+                }
+                self.last_pos = RECT::default();
+                return;
+            }
+        }
+        if self.child {
+            let mut p = POINT { x, y };
+            unsafe {
+                let _ = ScreenToClient(self.tb, &mut p);
+            }
+            x = p.x;
+            y = p.y;
+        }
+        let want = RECT { left: x, top: y, right: x + w, bottom: y + spot.height };
+        let visible = unsafe { IsWindowVisible(self.bar).as_bool() };
+        unsafe {
+            if want != self.last_pos || !visible {
+                let after = if self.child { HWND_TOP } else { HWND_TOPMOST };
+                let r = SetWindowPos(self.bar, after, x, y, w, spot.height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                log(&format!("place x={x} y={y} w={w} h={} child={} obs={:?}/{:?} -> {r:?}", spot.height, self.child, obstacles.widgets_right, obstacles.apps_left));
+                self.last_pos = want;
+            } else if !self.child {
+                let _ = SetWindowPos(self.bar, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    }
+}
+
 struct App {
     inst: HINSTANCE,
     main: HWND,
-    bar: HWND,
     card: HWND,
-    tb: HWND,
-    child: bool,
+    /// The main taskbar's strip first, then those of the other displays.
+    strips: Vec<Strip>,
     cfg: Config,
     cpu: CpuLoad,
     net: Net,
@@ -146,14 +277,13 @@ struct App {
     snap: Snapshot,
     hist: History,
     renderer: Renderer,
-    bar_surf: Surface,
     card_surf: Surface,
     theme: Theme,
     scanner: taskbar::Scanner,
     obstacles_at: Option<Instant>,
-    last_pos: RECT,
-    last_sig: String,
     hover: bool,
+    /// The strip the mouse is on.
+    hover_bar: HWND,
     /// The mouse is on the strip and the hover timer is running.
     hover_wait: bool,
     paused: bool,
@@ -173,10 +303,8 @@ impl App {
         let app = Self {
             inst,
             main,
-            bar: HWND::default(),
             card,
-            tb: HWND::default(),
-            child: false,
+            strips: Vec::new(),
             cfg: Config::load(),
             cpu: CpuLoad::new(),
             net: Net::new(),
@@ -187,14 +315,12 @@ impl App {
             snap: Snapshot::default(),
             hist: History::default(),
             renderer: Renderer::new()?,
-            bar_surf: Surface::new(),
             card_surf: Surface::new(),
             theme: if taskbar::light_theme() { Theme::light() } else { Theme::dark() },
             scanner: taskbar::Scanner::start(main, WM_APP_SCANNED),
             obstacles_at: None,
-            last_pos: RECT::default(),
-            last_sig: String::new(),
             hover: false,
+            hover_bar: HWND::default(),
             hover_wait: false,
             paused: false,
             pending: false,
@@ -232,13 +358,16 @@ impl App {
         self.hist.push_sampled(&self.snap, self.cfg.show_gpu || self.hover, self.cfg.show_ssd || self.hover);
     }
 
-    // ── Strip window ──
+    // ── Strip windows ──
 
-    /// `false`: the strip window couldn't be (re)created right now (a taskbar scan holds the lock).
-    fn ensure_bar(&mut self) -> bool {
-        let tb = taskbar::find().unwrap_or_default();
-        let alive = unsafe { IsWindow(self.bar).as_bool() };
-        if alive && tb == self.tb && (!self.child || unsafe { GetParent(self.bar) }.ok() == Some(tb)) {
+    /// One strip per taskbar we should be on. `false`: they couldn't be (re)created right now (a
+    /// taskbar scan holds the lock).
+    fn ensure_strips(&mut self) -> bool {
+        let mut want = vec![taskbar::find().unwrap_or_default()];
+        if self.cfg.all_displays {
+            want.extend(taskbar::find_secondary());
+        }
+        if self.strips.len() == want.len() && self.strips.iter().zip(&want).all(|(s, tb)| s.is_on(*tb)) {
             return true;
         }
         // Creating and reparenting a window into Explorer's taskbar while the scan thread talks to
@@ -247,69 +376,33 @@ impl App {
             self.pending = true;
             return false;
         };
-        unsafe {
-            if alive {
-                let _ = DestroyWindow(self.bar);
-            }
-            self.tb = tb;
-            self.bar = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                w!("NabizBar"),
-                w!("Nabiz"),
-                WS_POPUP,
-                0,
-                0,
-                1,
-                1,
-                None,
-                None,
-                self.inst,
-                None,
-            )
-            .unwrap_or_default();
-            self.child = false;
-            if !tb.is_invalid() {
-                // As a child of the taskbar we hide/show with it and stay on top of it.
-                SetWindowLongPtrW(self.bar, GWL_STYLE, (WS_CHILD | WS_CLIPSIBLINGS).0 as isize);
-                if SetParent(self.bar, tb).is_ok() {
-                    self.child = true;
-                } else {
-                    SetWindowLongPtrW(self.bar, GWL_STYLE, WS_POPUP.0 as isize);
-                    SetWindowLongPtrW(self.bar, GWL_EXSTYLE, (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST).0 as isize);
-                }
-            }
+        let mut old = std::mem::take(&mut self.strips);
+        for tb in want {
+            let s = match old.iter().position(|s| s.is_on(tb)) {
+                Some(i) => old.swap_remove(i),
+                None => Strip::create(self.inst, tb),
+            };
+            self.strips.push(s);
         }
-        self.last_pos = RECT::default();
-        self.last_sig.clear();
+        for s in &old {
+            s.destroy();
+        }
         self.obstacles_at = None;
+        // The strip under the mouse is gone, and with it the message that would close the card.
+        if (self.hover || self.hover_wait) && !self.hover_bar.is_invalid() && !self.strips.iter().any(|s| s.bar == self.hover_bar) {
+            self.hide_card();
+        }
         true
     }
 
-    fn scale(&self) -> f32 {
-        let dpi = if self.tb.is_invalid() { 96 } else { unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.tb) } };
-        dpi.max(96) as f32 / 96.0
-    }
-
-    fn tb_height(&self) -> i32 {
-        let mut r = RECT::default();
-        unsafe {
-            if self.tb.is_invalid() || GetWindowRect(self.tb, &mut r).is_err() {
-                return 48;
-            }
-        }
-        (r.bottom - r.top).min(r.right - r.left)
-    }
-
     fn redraw(&mut self, force: bool) {
-        if !self.ensure_bar() {
+        if !self.ensure_strips() {
             return;
         }
-        let scale = self.scale();
-        let h = self.tb_height() as f32 / scale;
         let temp_on = self.temp_on();
         let ssd_present = self.disk.as_ref().is_some_and(|d| d.present());
         let ssd_label = self.disk.as_ref().map(|d| d.label()).unwrap_or("SSD");
-        let App { cfg, snap, hist, theme, renderer, bar_surf, gpu, .. } = self;
+        let App { cfg, snap, hist, theme, renderer, strips, gpu, .. } = self;
         let mut metrics = Vec::new();
         if cfg.show_cpu {
             metrics.push(Metric { label: "CPU", val: snap.cpu, temp_slot: temp_on, temp: snap.cpu_temp, accent: theme.cpu, hist: &hist.cpu, temp_only: false, limits: (80.0, 90.0) });
@@ -331,35 +424,44 @@ impl App {
         }
         let net = cfg.show_net.then(|| (fmt::rate(snap.down), fmt::rate(snap.up), &hist.down, &hist.up));
         // No need to redraw if the visible text didn't change (except the graph style: it scrolls every tick).
-        let mut sig = format!("{:?}|{}|", cfg.style, scale);
+        let mut text = format!("{:?}|", cfg.style);
         for m in &metrics {
             // The warning color comes from the exact value, which the rounded text can hide (79.9° and 80.0°).
             let level = m.temp.map_or(0, |t| (t >= m.limits.0) as u8 + (t >= m.limits.1) as u8);
-            sig += &format!("{}{}{}{}|", m.label, fmt::pct(m.val), fmt::temp(m.temp), level);
+            text += &format!("{}{}{}{}|", m.label, fmt::pct(m.val), fmt::temp(m.temp), level);
         }
         if let Some((d, u, _, _)) = &net {
-            sig += d;
-            sig += u;
-        }
-        if !force && cfg.style != Style::Graphs && sig == self.last_sig {
-            // The strip text is unchanged, but the card shows more (graphs, memory) and keeps moving.
-            if self.hover {
-                self.draw_card();
-            }
-            return;
+            text += d;
+            text += u;
         }
         let data = BarData { metrics, net };
         let style = cfg.style;
-        renderer.paint(bar_surf, scale, Some(h), |p| render::draw_bar(p, style, &data, theme, h));
-        let Ok(_guard) = taskbar::UI_LOCK.try_lock() else {
-            log("redraw: scan busy, deferred");
-            self.pending = true;
-            return;
-        };
-        self.pending = false;
-        bar_surf.present(self.bar, None);
-        self.last_sig = sig;
-        self.place_locked();
+        let mut drawn = Vec::new();
+        for (i, s) in strips.iter_mut().enumerate() {
+            let scale = s.scale();
+            let sig = format!("{scale}|{text}");
+            if !force && style != Style::Graphs && sig == s.last_sig {
+                continue;
+            }
+            let h = s.tb_height() as f32 / scale;
+            renderer.paint(&mut s.surf, scale, Some(h), |p| render::draw_bar(p, style, &data, theme, h));
+            drawn.push((i, sig));
+        }
+        if !drawn.is_empty() {
+            let Ok(_guard) = taskbar::UI_LOCK.try_lock() else {
+                log("redraw: scan busy, deferred");
+                self.pending = true;
+                return;
+            };
+            self.pending = false;
+            for (i, sig) in drawn {
+                let s = &mut self.strips[i];
+                s.surf.present(s.bar, None);
+                s.last_sig = sig;
+            }
+            self.place_locked();
+        }
+        // Even if the strip text is unchanged, the card shows more (graphs, memory) and keeps moving.
         if self.hover {
             self.draw_card();
         }
@@ -374,80 +476,28 @@ impl App {
 
     /// Called while holding `UI_LOCK`.
     fn place_locked(&mut self) {
-        if self.tb.is_invalid() {
-            return;
-        }
         let stale = self.obstacles_at.map(|t| t.elapsed() > Duration::from_secs(30)).unwrap_or(true);
         if stale || TASKBAR_DIRTY.swap(false, Ordering::Relaxed) {
             // We re-place on WM_APP_SCANNED when the result arrives; no waiting here.
-            self.scanner.request(self.tb);
+            self.scanner.request(self.strips.iter().map(|s| s.tb).filter(|tb| !tb.is_invalid()));
             self.obstacles_at = Some(Instant::now());
         }
-        let obstacles = taskbar::obstacles();
-        let w = self.bar_surf.w;
-        let Some(spot) = taskbar::spot(self.tb, &obstacles, w) else {
-            log("spot: none");
-            unsafe {
-                let _ = ShowWindow(self.bar, SW_HIDE);
-            }
-            return;
-        };
-        let (mut x, mut y) = (spot.x, spot.y);
-        if spot.max_w < w {
-            // No room on the left (many open apps): move to the left of the notification area.
-            let mut tr = RECT::default();
-            let tray = unsafe { FindWindowExW(self.tb, None, w!("TrayNotifyWnd"), None) }.ok();
-            let tray_left = match tray {
-                Some(t) if unsafe { GetWindowRect(t, &mut tr) }.is_ok() && tr.right > tr.left => tr.left,
-                _ => spot.tb_rect.right - (300.0 * self.scale()) as i32,
-            };
-            x = tray_left - (12.0 * self.scale()) as i32 - w;
-            // The centered app group reaches as far right of the center as it does left of it: only
-            // move there if the strip fits between the group and the tray, otherwise stay hidden
-            // rather than cover app buttons.
-            let gap = (12.0 * self.scale()) as i32;
-            let center = (spot.tb_rect.left + spot.tb_rect.right) / 2;
-            let fits = obstacles.apps_left.is_some_and(|l| x >= 2 * center - l + gap);
-            if !fits {
-                unsafe {
-                    let _ = ShowWindow(self.bar, SW_HIDE);
-                }
-                self.last_pos = RECT::default();
-                return;
-            }
-        }
-        if self.child {
-            let mut p = POINT { x, y };
-            unsafe {
-                let _ = ScreenToClient(self.tb, &mut p);
-            }
-            x = p.x;
-            y = p.y;
-        }
-        let want = RECT { left: x, top: y, right: x + w, bottom: y + spot.height };
-        let visible = unsafe { IsWindowVisible(self.bar).as_bool() };
-        unsafe {
-            if want != self.last_pos || !visible {
-                let after = if self.child { HWND_TOP } else { HWND_TOPMOST };
-                let r = SetWindowPos(self.bar, after, x, y, w, spot.height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                log(&format!("place x={x} y={y} w={w} h={} child={} obs={:?}/{:?} -> {r:?}", spot.height, self.child, obstacles.widgets_right, obstacles.apps_left));
-                self.last_pos = want;
-            } else if !self.child {
-                let _ = SetWindowPos(self.bar, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
+        for s in &mut self.strips {
+            s.place();
         }
     }
 
     // ── Card ──
 
     fn draw_card(&mut self) {
-        let scale = self.scale();
+        let Some(s) = self.strips.iter().find(|s| s.bar == self.hover_bar).or(self.strips.first()) else { return };
+        let (bar, tb, scale) = (s.bar, s.tb, s.scale());
         let ssd_present = self.disk.as_ref().is_some_and(|d| d.present());
         let mut br = RECT::default();
         let mut tr = RECT::default();
         unsafe {
-            let _ = GetWindowRect(self.bar, &mut br);
-            let _ = GetWindowRect(self.tb, &mut tr);
+            let _ = GetWindowRect(bar, &mut br);
+            let _ = GetWindowRect(tb, &mut tr);
         }
         let App { cfg, snap, hist, theme, renderer, card_surf, gpu, ctemp, cpu_name, disk, .. } = self;
         let d = CardData {
@@ -467,16 +517,13 @@ impl App {
         let gap = (8.0 * scale) as i32;
         // Aligned with the strip; kept on screen if the strip is near an edge.
         let x = br.left.clamp(tr.left, (tr.right - cw).max(tr.left));
-        let taskbar_on_top = tr.top <= 0 && tr.bottom < 200;
-        let mut y = if taskbar_on_top { tr.bottom + gap } else { tr.top - ch - gap };
+        // Other displays can start anywhere, also at negative coordinates.
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let top = if unsafe { GetMonitorInfoW(MonitorFromWindow(tb, MONITOR_DEFAULTTOPRIMARY), &mut mi) }.as_bool() { mi.rcMonitor.top } else { 0 };
+        let taskbar_on_top = tr.top <= top && tr.bottom - top < 200;
         // A very high display scale can make the card taller than the space above the taskbar:
         // keep its top on the screen.
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        unsafe {
-            if GetMonitorInfoW(MonitorFromWindow(self.tb, MONITOR_DEFAULTTOPRIMARY), &mut mi).as_bool() {
-                y = y.max(mi.rcMonitor.top);
-            }
-        }
+        let y = if taskbar_on_top { tr.bottom + gap } else { (tr.top - ch - gap).max(top) };
         self.card_surf.present(self.card, Some(POINT { x, y }));
         unsafe {
             let _ = SetWindowPos(self.card, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -596,6 +643,7 @@ impl App {
                 TempState::Failed => item(m, MF_UNCHECKED | temp_busy, ID_CPUTEMP, t("CPU sıcaklığı okunamadı, onar…", "CPU temperature unavailable, repair…")),
             }
             item(m, check(autostart::run_key_set()), ID_AUTOSTART, t("Windows ile başlat", "Start with Windows"));
+            item(m, check(self.cfg.all_displays), ID_ALL_DISPLAYS, t("Tüm ekranlarda göster", "Show on all displays"));
             let lang = CreatePopupMenu().ok()?;
             item(lang, check(self.cfg.lang == Lang::Auto), ID_LANG_AUTO, t("Otomatik (Windows dili)", "Automatic (Windows language)"));
             item(lang, check(self.cfg.lang == Lang::Tr), ID_LANG_TR, "Türkçe");
@@ -651,6 +699,8 @@ impl App {
                     SetCoalescableTimer(self.main, TIMER_SAMPLE, self.cfg.interval_ms, None, 50);
                 }
             }
+            // `redraw` below adds or removes the other strips.
+            ID_ALL_DISPLAYS => self.cfg.all_displays ^= true,
             ID_CPUTEMP if self.removing => return,
             ID_CPUTEMP => return self.cpu_temp_command(),
             ID_AUTOSTART => return self.autostart_command(),
@@ -827,7 +877,8 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     unsafe {
                         let _ = KillTimer(a.main, TIMER_FIRST);
                     }
-                } else if fullscreen() {
+                } else if a.strips.len() < 2 && fullscreen() {
+                    // (With strips on several displays, those beside the full-screen app are still visible.)
                     if !a.fs_paused {
                         // Like a display-off pause: the first reading afterwards mustn't average over it.
                         a.fs_paused = true;
@@ -879,8 +930,8 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     a.draw_card();
                 }
             } else if wp.0 == TIMER_PLACE {
-                a.ensure_bar();
-                if a.last_sig.is_empty() {
+                a.ensure_strips();
+                if a.strips.iter().any(|s| s.last_sig.is_empty()) {
                     a.redraw(true);
                 } else {
                     a.place();
@@ -984,7 +1035,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         _ if msg != 0 && msg == TASKBAR_CREATED.with(|c| c.get()) => with(|a| {
             // Explorer restarted: the old taskbar is gone, and our strip with it.
-            a.ensure_bar();
+            a.ensure_strips();
             a.redraw(true);
         }),
         _ => None,
@@ -1000,8 +1051,13 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
     match msg {
         WM_MOUSEMOVE => {
             with(|a| {
+                // Straight from another strip, before that one reported the mouse leaving.
+                if (a.hover || a.hover_wait) && a.hover_bar != hwnd {
+                    a.hide_card();
+                }
                 if !a.hover && !a.hover_wait {
                     a.hover_wait = true;
+                    a.hover_bar = hwnd;
                     let mut t = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -1017,7 +1073,12 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             LRESULT(0)
         }
         MSG_MOUSELEAVE => {
-            with(|a| a.hide_card());
+            with(|a| {
+                // Not if the mouse is already on another strip.
+                if a.hover_bar == hwnd {
+                    a.hide_card();
+                }
+            });
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -1182,7 +1243,9 @@ fn main() {
             a.sample();
             log("sampled");
             a.redraw(true);
-            log(&format!("drawn {}x{}", a.bar_surf.w, a.bar_surf.h));
+            for s in &a.strips {
+                log(&format!("drawn {}x{}", s.surf.w, s.surf.h));
+            }
             a.start_timers();
             SetTimer(a.main, TIMER_FIRST, 300, None);
             // First setup when CPU temperature is wanted; an update of the installed copy in any case.

@@ -108,6 +108,7 @@ Hepsi sağ tık menüsünde; `HKCU\Software\Nabiz` altında saklanır:
 - **Güncelleme aralığı**: 1, 2 ya da 5 saniye
 - **CPU sıcaklığını göster** / **CPU sıcaklığını etkinleştir…**
 - **Windows ile başlat**
+- **Tüm ekranlarda göster**: şeridi diğer ekranların görev çubuklarına da ekler (başlangıçta kapalı); birden çok şerit varken Nabiz tam ekran uygulamalarda da güncellemeyi sürdürür
 - **Dil**: otomatik, Türkçe, English
 
 ## Sık sorulanlar
@@ -135,8 +136,9 @@ değerle eşleşmezse çalıştırmaz. Adres ve özet değeri <a href="THIRD_PAR
 <summary><b>Şerit görünmüyor ya da başka bir yerde.</b></summary>
 <br>
 Nabiz, ortalanmış simgelerin solundaki boşluğu kullanır. Çok sayıda uygulama açıksa ya da simgeler
-sola hizalıysa bildirim alanının yanına geçer. Dikey görev çubukları ve ikinci monitördeki görev
-çubukları henüz desteklenmiyor. İki tarafta da yer yoksa şerit, uygulama düğmelerinin üstünü kapatmak
+sola hizalıysa bildirim alanının yanına geçer. Diğer ekranlar için menüden <b>Tüm ekranlarda
+göster</b>'i aç; Windows'un görev çubuğunu o ekranda da göstermesi gerekir (Ayarlar → Kişiselleştirme →
+Görev çubuğu → Görev çubuğu davranışları). Dikey görev çubukları henüz desteklenmiyor. İki tarafta da yer yoksa şerit, uygulama düğmelerinin üstünü kapatmak
 yerine uygulamalar kapanana kadar gizlenir. Nabiz çalışırken <code>nabiz.exe</code>'yi yeniden
 çalıştırmak menüsünü fare imlecinin yanında açar; ayarlara her zaman ulaşabilirsin.
 </details>
