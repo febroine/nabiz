@@ -1051,6 +1051,10 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
     match msg {
         WM_MOUSEMOVE => {
             with(|a| {
+                // Straight from another strip, before that one reported the mouse leaving.
+                if (a.hover || a.hover_wait) && a.hover_bar != hwnd {
+                    a.hide_card();
+                }
                 if !a.hover && !a.hover_wait {
                     a.hover_wait = true;
                     a.hover_bar = hwnd;
@@ -1070,7 +1074,7 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         MSG_MOUSELEAVE => {
             with(|a| {
-                // Going straight from one strip to another can report the new one first.
+                // Not if the mouse is already on another strip.
                 if a.hover_bar == hwnd {
                     a.hide_card();
                 }
