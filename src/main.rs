@@ -1081,11 +1081,18 @@ fn main() {
         i18n::apply(cfg.lang);
     }
     // Started unelevated with CPU temperature wanted and setup done: the task starts the elevated copy.
-    if !is_admin() && cfg.cpu_temp && !has("/from-task") && instance::hand_over_to_task() {
-        log("handed over to task");
-        return;
+    let mut open_menu = true;
+    if !is_admin() && cfg.cpu_temp && !has("/from-task") {
+        match instance::hand_over_to_task() {
+            instance::HandOver::Done => {
+                log("handed over to task");
+                return;
+            }
+            instance::HandOver::TimedOut => open_menu = false,
+            instance::HandOver::No => {}
+        }
     }
-    let Some(_mutex) = instance::acquire(is_admin() && has("/setup")) else { log("already running"); return };
+    let Some(_mutex) = instance::acquire(is_admin() && has("/setup"), open_menu) else { log("already running"); return };
     log("mutex ok");
     drop(setup_lock);
     // Not while another account's setup runs: it may need its moved-aside copy for a rollback.

@@ -16,12 +16,22 @@ use crate::sensors::cputemp::{CpuTemp, State};
 
 const MUTEX: windows::core::PCWSTR = w!("Local\\Nabiz.Single");
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum Running {
     None,
     /// Running at our privilege level (or lower).
     Yes,
-    /// Running elevated while we aren't: an elevated creator's mutex can't be opened from here.
+    /// Running elevated.
     Elevated,
+}
+
+/// What an existing mutex means. `owner`: the running instance's elevation (outer `None`: it has no
+/// window yet; inner `None`: its token can't be read, which only happens with a more privileged one).
+fn classify(owner: Option<Option<bool>>) -> Running {
+    match owner {
+        None | Some(Some(false)) => Running::Yes,
+        Some(_) => Running::Elevated,
+    }
 }
 
 pub fn running() -> Running {
@@ -31,7 +41,9 @@ pub fn running() -> Running {
                 let exists = GetLastError() == ERROR_ALREADY_EXISTS;
                 let _ = CloseHandle(m);
                 if exists {
-                    Running::Yes
+                    // Being able to open the mutex doesn't mean its owner is unelevated: Windows
+                    // usually grants the whole sign-in session access to it. Ask the process.
+                    classify(running_window().map(|(_, pid)| process_elevated(pid)))
                 } else {
                     Running::None
                 }
@@ -119,8 +131,9 @@ fn should_replace(pid: u32) -> bool {
 
 /// Takes the single-instance mutex, closing a running instance if this one should replace it.
 /// `force`: always replace (a finished setup: the running instance has stale sensor state).
+/// `open_menu`: if the running instance stays, open its menu.
 /// `None`: this process should exit.
-pub fn acquire(force: bool) -> Option<HANDLE> {
+pub fn acquire(force: bool, open_menu: bool) -> Option<HANDLE> {
     let mut asked_to_close = false;
     for _ in 0..400 {
         unsafe {
@@ -136,7 +149,9 @@ pub fn acquire(force: bool) -> Option<HANDLE> {
             if !asked_to_close {
                 if let Some((hwnd, pid)) = running_window() {
                     if !force && !should_replace(pid) {
-                        show_running_menu(hwnd, pid);
+                        if open_menu {
+                            show_running_menu(hwnd, pid);
+                        }
                         return None;
                     }
                     // Can fail while its message filter isn't set up yet: then try again.
@@ -162,11 +177,22 @@ pub fn task_ready() -> bool {
     autostart::task_exists() && (autostart::running_installed() || autostart::copy_up_to_date())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum HandOver {
+    /// Not applicable: start normally.
+    No,
+    /// An elevated instance is running: this process should exit.
+    Done,
+    /// The task was started but Nabiz hasn't come up yet. It still may: an instance that appears
+    /// from here on is our own doing, not a second start by the user.
+    TimedOut,
+}
+
 /// Unelevated start with CPU temperature wanted and setup done: start the elevated copy through the
-/// task (no UAC) and check that it really came up. `true`: this process should exit.
-pub fn hand_over_to_task() -> bool {
+/// task (no UAC) and check that it really came up.
+pub fn hand_over_to_task() -> HandOver {
     if CpuTemp::open("").state != State::NoAdmin || !task_ready() {
-        return false;
+        return HandOver::No;
     }
     if matches!(running(), Running::Elevated) {
         // Already running as admin: a second start of the same build does nothing; a different build
@@ -179,22 +205,41 @@ pub fn hand_over_to_task() -> bool {
         if let (true, Some((hwnd, pid))) = (same, win) {
             show_running_menu(hwnd, pid);
         }
-        return same;
+        return if same { HandOver::Done } else { HandOver::No };
     }
     // If the task doesn't bring up Nabiz, carry on unelevated (without CPU temperature).
     start_task_and_wait()
 }
 
 /// Runs the task and waits up to ~6 s for an elevated Nabiz to appear.
-pub fn start_task_and_wait() -> bool {
+fn start_task_and_wait() -> HandOver {
     if !autostart::run_task() {
-        return false;
+        return HandOver::No;
     }
     for _ in 0..40 {
         std::thread::sleep(Duration::from_millis(150));
         if matches!(running(), Running::Elevated) {
-            return true;
+            return HandOver::Done;
         }
     }
-    false
+    HandOver::TimedOut
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elevated_instance_is_recognized_when_its_mutex_can_be_opened() {
+        assert_eq!(classify(Some(Some(true))), Running::Elevated);
+        assert_eq!(classify(Some(None)), Running::Elevated);
+        assert_eq!(classify(Some(Some(false))), Running::Yes);
+        // Holds the mutex but has no window yet: keep polling.
+        assert_eq!(classify(None), Running::Yes);
+    }
+
+    #[test]
+    fn own_elevation_can_be_read() {
+        assert_eq!(process_elevated(std::process::id()), Some(crate::elevate::is_admin()));
+    }
 }

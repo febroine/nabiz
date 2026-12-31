@@ -1,6 +1,6 @@
 [package]
 name = "nabiz"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Windows görev çubuğu için hafif sistem monitörü: CPU, GPU, RAM, sıcaklık ve canlı ağ hızı"
 license = "MIT"

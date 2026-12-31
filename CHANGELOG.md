@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1
+
+- Fixed the right-click menu opening by itself every time Windows starts when CPU temperature is enabled ([#1](https://github.com/febroine/nabiz/issues/1))
+- With CPU temperature enabled, starting Nabiz again while it's running opens its menu right away instead of after about 6 seconds
+
 ## 0.1.0
 
 First release.
