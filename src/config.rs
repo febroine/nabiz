@@ -34,6 +34,8 @@ pub struct Config {
     /// Which exe setup (UAC) was offered for; it isn't offered automatically again for the same exe.
     pub setup_asked: u32,
     pub lang: Lang,
+    /// Also show the strip on the taskbars of the other displays. Default: off.
+    pub all_displays: bool,
     /// Field values as last loaded or saved (see `NAMES`). `save` writes only fields that differ,
     /// so a stale in-memory copy of a field another process changed (setup writes `SetupAsked`,
     /// `CpuTemp`) doesn't overwrite it when an unrelated setting is saved. `None`: never loaded,
@@ -41,7 +43,7 @@ pub struct Config {
     saved: Cell<Option<[u32; FIELDS]>>,
 }
 
-const FIELDS: usize = 10;
+const FIELDS: usize = 11;
 
 /// Registry value names, in the order of `Config::values`.
 const NAMES: [PCWSTR; FIELDS] = [
@@ -55,6 +57,7 @@ const NAMES: [PCWSTR; FIELDS] = [
     w!("CpuTemp"),
     w!("SetupAsked"),
     w!("Language"),
+    w!("AllDisplays"),
 ];
 
 impl Default for Config {
@@ -70,6 +73,7 @@ impl Default for Config {
             cpu_temp: true,
             setup_asked: 0,
             lang: Lang::Auto,
+            all_displays: false,
             saved: Cell::new(None),
         }
     }
@@ -109,6 +113,7 @@ impl Config {
             cpu_temp: b(w!("CpuTemp"), d.cpu_temp),
             setup_asked: get(w!("SetupAsked")).unwrap_or(0),
             lang: Lang::from_u32(get(w!("Language")).unwrap_or(0)),
+            all_displays: b(w!("AllDisplays"), d.all_displays),
             saved: Cell::new(None),
         };
         c.saved.set(Some(c.values()));
@@ -128,6 +133,7 @@ impl Config {
             self.cpu_temp as u32,
             self.setup_asked,
             self.lang as u32,
+            self.all_displays as u32,
         ]
     }
 

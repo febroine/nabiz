@@ -107,6 +107,7 @@ Everything is in the right-click menu and saved under `HKCU\Software\Nabiz`:
 - **Update interval**: 1, 2 or 5 seconds
 - **Show CPU temperature** / **Enable CPU temperature…**
 - **Start with Windows**
+- **Show on all displays**: also adds the strip to the taskbars of your other displays (off by default); while there is more than one strip, Nabiz keeps updating during full-screen apps
 - **Language**: automatic, Türkçe, English
 
 ## FAQ
@@ -133,8 +134,9 @@ the source code. The pinned URL and hash are listed in <a href="THIRD_PARTY.md">
 <summary><b>The strip doesn't show up, or it's in a different place.</b></summary>
 <br>
 Nabiz uses the empty space left of the centered icons. With many open apps, or with left-aligned
-icons, it moves next to the notification area instead. Vertical taskbars and taskbars on secondary
-monitors aren't supported yet. If there's no room on either side, the strip hides until apps are
+icons, it moves next to the notification area instead. For other displays, turn on <b>Show on all
+displays</b> in the menu; Windows must show its taskbar there too (Settings → Personalization →
+Taskbar → Taskbar behaviors). Vertical taskbars aren't supported yet. If there's no room on either side, the strip hides until apps are
 closed rather than cover their buttons. Running <code>nabiz.exe</code> again while it's running opens
 its menu at the mouse pointer, so the settings are always reachable.
 </details>

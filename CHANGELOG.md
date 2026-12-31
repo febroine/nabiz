@@ -2,6 +2,7 @@
 
 ## 0.1.1
 
+- New setting **Show on all displays**: shows the strip on the taskbars of your other displays too (off by default)
 - Fixed the right-click menu opening by itself every time Windows starts when CPU temperature is enabled ([#1](https://github.com/febroine/nabiz/issues/1))
 - With CPU temperature enabled, starting Nabiz again while it's running opens its menu right away instead of after about 6 seconds
 
